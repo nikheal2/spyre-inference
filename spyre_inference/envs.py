@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     SPYRE_NUM_CPUS: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
+    SPYRE_VISION_DYNAMIC_TILE: int = 0
 
 _cache: dict[str, Any] = {}
 
@@ -146,6 +147,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # completes. "0" (default) encodes each image in one step. Compiled vision towers
     # (SpyreVisionEncoderMixin) only.
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
+    # Pixtral (Ministral-3) only, experimental (#1787): compile the vision encoder once over a
+    # patch count declared dynamic, in loops of this many rows, instead of once per token
+    # budget. "0" (default) keeps the budgets. The tower then runs unsharded on every rank.
+    "SPYRE_VISION_DYNAMIC_TILE": lambda: int(os.getenv("SPYRE_VISION_DYNAMIC_TILE", "0")),
 }
 # --8<-- [end:env-vars-definition]
 
