@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -188,15 +189,19 @@ def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
             wrapper.embed_input_ids(torch.zeros(n, dtype=torch.int32))
 
 
+def _has_vision_graphs(runner: "SpyreModelRunnerV2") -> bool:
+    return runner.supports_mm_inputs and isinstance(runner.get_model(), SpyreVisionEncoderMixin)
+
+
 def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
     """A SpyreVisionEncoderMixin tower compiles per token budget, then serves through the
     encoder runner's graph manager.
 
     Not keyed on cudagraph_mm_encoder, which also gates GPU-only memory profiling.
     """
-    model = runner.get_model()
-    if not runner.supports_mm_inputs or not isinstance(model, SpyreVisionEncoderMixin):
+    if not _has_vision_graphs(runner):
         return
+    model = runner.get_model()
     budget = MultiModalBudget(runner.vllm_config, runner.mm_registry, enable_cache=False)
     # The processor's largest item, as upstream computes it for the scheduler's budget.
     model.max_tokens_per_item = max(budget.mm_max_toks_per_item[m] for m in model.vision_modalities)
@@ -224,6 +229,26 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
         wrapper.embed_input_ids(
             torch.zeros(n, dtype=torch.int32), image_rows, is_multimodal=is_multimodal
         )
+
+
+def _record_vision_graphs_parallel(
+    runner: "SpyreModelRunnerV2", sizes: list[int], workers: int
+) -> None:
+    """Record the encoder's per-budget graphs with their inner compiles forked.
+
+    Same two-pass shape as _warm_dummies_parallel: trace once against placeholder
+    outputs to submit every budget graph to the pool, then retrace against the
+    finished caches and capture for real.
+    """
+    pp = _parallel_precompile_module()
+    assert pp is not None
+    logger.info("Parallel precompile: %d workers for the vision encoder graphs.", workers)
+    with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
+        with pp.fork_inner_compiles(workers, placeholders=True) as pool:
+            _record_vision_graphs(runner, sizes)
+        torch._dynamo.reset()
+        with pp.SecondPassCheck(expected=pool.ok):
+            _record_vision_graphs(runner, sizes)
 
 
 def _record_attention(runner: "SpyreModelRunnerV2") -> None:
@@ -275,14 +300,89 @@ def _set_spyre_compilation_settings(config: VllmConfig):
         torch_inductor_config.freezing = freezing_value
 
 
+def _run_dummy_calls(
+    runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths: list[int]
+) -> None:
+    """Run every dummy call, the sampler widths and the multimodal embeds once."""
+    widest = None
+    for call in calls:
+        hidden_states, sample_hidden_states = _dummy_run(runner, call.num_tokens, call.skip_attn)
+        if runner.pooling_runner is not None:
+            _warm_pooling(runner, hidden_states)
+            continue
+        warm_sample_row_gathers(cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths)
+        if widest is None:
+            widest = sample_hidden_states
+    if isinstance(runner.speculator, SpyreDFlashSpeculator):
+        runner.speculator.warm_draft_batches()
+    if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
+        _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
+        _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
+    if not runner.model_config.enforce_eager:
+        _warm_multimodal(runner, [c.num_tokens for c in calls])
+    if widest is not None:
+        # The wrapper pads compute_logits onto these widths, so the lm_head and the
+        # sampler compile one graph per width here instead of on first use.
+        wrapper = cast(_SpyreModelWrapper, runner.model)
+        for rows in sorted(wrapper._logits_row_buckets, reverse=True):
+            if rows <= widest.shape[0]:
+                runner._dummy_sampler_run(widest[:rows])
+            else:
+                # Wider than any sampled batch: the prompt-logprobs chunk, which
+                # only goes through compute_logits, never the sampler.
+                wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+
+
+def _warm_dummies(
+    runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths: list[int]
+) -> None:
+    # Under inference_mode like MRV2's execute_model: grad mode is a guard on every
+    # compiled graph, so warming outside it misses each one at serving time.
+    with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
+        _run_dummy_calls(runner, calls, row_widths)
+
+
+def _parallel_precompile_module():
+    """torch-spyre's fork pool for inner compiles, or None when the rev lacks it."""
+    try:
+        from torch_spyre._inductor import parallel_precompile
+    except ImportError:
+        return None
+    return parallel_precompile
+
+
+def _warm_dummies_parallel(
+    runner: "SpyreModelRunnerV2",
+    calls: list[DummyCall],
+    row_widths: list[int],
+    workers: int,
+) -> None:
+    """Warm every graph with its LX planning and dbo-opt in a forked child.
+
+    torch-spyre's LX planning and dbo-opt are most of a compile's time, and they are
+    host work, so several graphs' inner compiles can run at once. The first pass runs
+    each dummy forward on placeholder outputs, submitting every compiled graph to the
+    pool; the replay then retraces against the finished caches and executes for real.
+    """
+    pp = _parallel_precompile_module()
+    assert pp is not None
+    logger.info("Parallel precompile: %d workers for %d dummy runs.", workers, len(calls))
+    with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
+        with pp.fork_inner_compiles(workers, placeholders=True) as pool:
+            _run_dummy_calls(runner, calls, row_widths)
+        # Drop the frames that traced against placeholder outputs: the replay must
+        # retrace, and then finds each child's entry in the FX graph cache.
+        torch._dynamo.reset()
+        with pp.SecondPassCheck(expected=pool.ok):
+            _run_dummy_calls(runner, calls, row_widths)
+
+
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
-    # Under inference_mode like MRV2's execute_model: grad mode is a guard on every
-    # compiled graph, so warming outside it misses each one at serving time.
     bucketer = SpyreShapeBucketer.for_config(runner.vllm_config)
     row_widths = (
         []
@@ -291,42 +391,42 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             bucketer.bucket_sizes, runner.max_num_reqs, runner.num_speculative_steps
         )
     )
+    workers = envs.SPYRE_PARALLEL_PRECOMPILE
+    parallel = workers > 0 and not runner.model_config.enforce_eager
+    if parallel and _parallel_precompile_module() is None:
+        logger.warning(
+            "SPYRE_PARALLEL_PRECOMPILE=%d but this torch-spyre has no parallel "
+            "precompile; warming serially.",
+            workers,
+        )
+        parallel = False
+    if parallel:
+        try:
+            _warm_dummies_parallel(runner, calls, row_widths, workers)
+        except Exception:
+            # A broken fork pool must not cost the engine its warmup: the children
+            # only fill the caches, so a serial pass finishes whatever is missing.
+            logger.exception("Parallel precompile failed; warming serially.")
+            torch._dynamo.reset()
+            _warm_dummies(runner, calls, row_widths)
+    else:
+        _warm_dummies(runner, calls, row_widths)
+    # The bench tooling (vllm-bench-serve's collect.py) parses this line.
+    logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
+    sizes = [c.num_tokens for c in calls]
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
-        widest = None
-        for call in calls:
-            hidden_states, sample_hidden_states = _dummy_run(
-                runner, call.num_tokens, call.skip_attn
-            )
-            if runner.pooling_runner is not None:
-                _warm_pooling(runner, hidden_states)
-                continue
-            warm_sample_row_gathers(
-                cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths
-            )
-            if widest is None:
-                widest = sample_hidden_states
-        if isinstance(runner.speculator, SpyreDFlashSpeculator):
-            runner.speculator.warm_draft_batches()
-        if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
-            _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
-            _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
-        if not runner.model_config.enforce_eager:
-            _warm_multimodal(runner, [c.num_tokens for c in calls])
-        if widest is not None:
-            # The wrapper pads compute_logits onto these widths, so the lm_head and the
-            # sampler compile one graph per width here instead of on first use.
-            wrapper = cast(_SpyreModelWrapper, runner.model)
-            for rows in sorted(wrapper._logits_row_buckets, reverse=True):
-                if rows <= widest.shape[0]:
-                    runner._dummy_sampler_run(widest[:rows])
-                else:
-                    # Wider than any sampled batch: the prompt-logprobs chunk, which
-                    # only goes through compute_logits, never the sampler.
-                    wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
-        # The bench tooling (vllm-bench-serve's collect.py) parses this line.
-        logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
         if runner.spyre_kv_caches:
             _record_attention(runner)
-        if not runner.model_config.enforce_eager:
-            _record_vision_graphs(runner, [c.num_tokens for c in calls])
+        if not runner.model_config.enforce_eager and _has_vision_graphs(runner):
+            if parallel:
+                try:
+                    _record_vision_graphs_parallel(runner, sizes, workers)
+                except Exception:
+                    # The encoder's graphs are only warmed here; a broken pool leaves
+                    # them cold, so record them serially rather than lose the pass.
+                    logger.exception("Parallel vision precompile failed; recording serially.")
+                    torch._dynamo.reset()
+                    _record_vision_graphs(runner, sizes)
+            else:
+                _record_vision_graphs(runner, sizes)
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

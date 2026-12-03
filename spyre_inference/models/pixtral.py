@@ -232,6 +232,17 @@ class SpyrePixtralForConditionalGeneration(
 
     # --- SpyreVisionEncoderMixin hooks ---
 
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        """Start at 512 tokens: below it a budget only spares padding.
+
+        The processor downsizes to ``longest_edge`` and never upscales, so small images do
+        reach small budgets, but every capture costs about the same cold-start time however
+        small the budget (roughly 90s on Ministral). An image under 512 tokens instead pads
+        up to a 512-token budget at serving: a few hundred padded tokens against a capture.
+        """
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(512, largest), largest
+
     def vision_item_tokens(self, mm_kwargs: dict[str, Any]) -> list[int]:
         p = self.vision_args.patch_size
         return [

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     SPYRE_MRV2_KERNELS: str = "host"
     SPYRE_COMPILE_GRANULARITY: str = "block"
     SPYRE_COMPILE_GUARD: str = "warn"
+    SPYRE_PARALLEL_PRECOMPILE: int = 0
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
@@ -77,6 +78,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # torch-spyre compiles every eager aten op, so those compiles continue for the
     # whole run; they are never reported.
     "SPYRE_COMPILE_GUARD": lambda: os.getenv("SPYRE_COMPILE_GUARD") or "warn",
+    # Fork up to N child processes per worker to run the Spyre inner compiles of the
+    # warmup's dummy runs in parallel (torch-spyre's parallel precompile). Each child
+    # does one graph's LX planning and dbo-opt, which are most of a compile's time and
+    # pure host work; the warmup traces every dummy run once against placeholder
+    # outputs, then replays it against the filled FX graph cache. "0" (default) warms
+    # serially. Values of 4 to 8 typically repay their tracing overhead on a compiled
+    # decoder, and more so the larger the graphs grow with depth.
+    "SPYRE_PARALLEL_PRECOMPILE": lambda: int(os.getenv("SPYRE_PARALLEL_PRECOMPILE", "0")),
     # When "1", wrap attention forward/softmax in torch.profiler.record_function
     # spans for kineto trace capture. Off by default: profiled runs are not
     # wall-clock comparable.

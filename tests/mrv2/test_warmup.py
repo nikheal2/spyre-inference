@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 from vllm.config import CompilationMode
 
+from spyre_inference import envs
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 from spyre_inference.v1.worker.spyre import warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
@@ -386,6 +387,189 @@ def test_draft_layers_record_with_the_drafts_builders_and_its_causality(monkeypa
 
     assert recorded["builders"] == {"target.0": target, "draft.0": draft, "draft.1": draft}
     assert recorded["causal"] == {"target.0": True, "draft.0": False, "draft.1": False}
+
+
+def _full_runner(**kwargs):
+    """A runner _run_dummy_calls can walk end to end with no model behind it."""
+    runner = _runner(**kwargs)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+    return runner
+
+
+@pytest.fixture
+def set_workers(monkeypatch):
+    """Set SPYRE_PARALLEL_PRECOMPILE and drop the module's cached value."""
+
+    def _set(n):
+        monkeypatch.setenv("SPYRE_PARALLEL_PRECOMPILE", str(n))
+        envs.clear_env_cache()
+
+    yield _set
+    envs.clear_env_cache()
+
+
+def _fake_precompile(events, *, ok=3, raise_on_enter=False, raise_on_call=None):
+    calls = {"n": 0}
+
+    @contextlib.contextmanager
+    def fork_inner_compiles(workers, placeholders=False):
+        calls["n"] += 1
+        events.append(("fork", workers, placeholders))
+        if raise_on_enter or calls["n"] == raise_on_call:
+            raise RuntimeError("fork pool broke")
+        yield SimpleNamespace(ok=ok)
+
+    def second_pass_check(expected):
+        events.append(("check", expected))
+        return contextlib.nullcontext()
+
+    return SimpleNamespace(
+        fork_inner_compiles=fork_inner_compiles, SecondPassCheck=second_pass_check
+    )
+
+
+def _record_dummies(monkeypatch):
+    calls = []
+
+    def dummy_run(runner, num_tokens, skip_attn):
+        calls.append(num_tokens)
+        return torch.zeros(num_tokens, 4), torch.zeros(1, 4)
+
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(warmup, "_dummy_run", dummy_run)
+    return calls
+
+
+def test_parallel_precompile_warms_twice_and_checks_the_replay_against_the_pool(
+    monkeypatch, set_workers
+) -> None:
+    calls = _record_dummies(monkeypatch)
+    resets = []
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
+    events = []
+    monkeypatch.setattr(
+        warmup, "_parallel_precompile_module", lambda: _fake_precompile(events, ok=3)
+    )
+    set_workers(2)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert events == [("fork", 2, True), ("check", 3)]
+    assert calls == [8, 1, 8, 1]
+    assert resets == [True]
+
+
+@pytest.mark.parametrize("workers,eager", [(0, False), (2, True)], ids=["env-off", "eager"])
+def test_serial_warmup_never_consults_the_fork_pool(
+    monkeypatch, set_workers, workers, eager
+) -> None:
+    calls = _record_dummies(monkeypatch)
+    monkeypatch.setattr(
+        warmup, "_parallel_precompile_module", lambda: pytest.fail("pool consulted")
+    )
+    set_workers(workers)
+
+    warmup.run(_full_runner(buckets=(1, 8), eager=eager, max_reqs=2, max_tokens=8))
+
+    assert calls == [8, 1]
+
+
+def test_a_torch_spyre_without_the_pool_warns_and_warms_serially(monkeypatch, set_workers) -> None:
+    calls = _record_dummies(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(warmup.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    monkeypatch.setattr(warmup, "_parallel_precompile_module", lambda: None)
+    set_workers(3)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert calls == [8, 1]
+    assert any("no parallel precompile" in w for w in warnings)
+
+
+def test_a_failed_parallel_pass_resets_and_falls_back_to_serial(monkeypatch, set_workers) -> None:
+    calls = _record_dummies(monkeypatch)
+    resets = []
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
+    errors = []
+    monkeypatch.setattr(warmup.logger, "exception", lambda msg, *a: errors.append(msg % a))
+    monkeypatch.setattr(
+        warmup,
+        "_parallel_precompile_module",
+        lambda: _fake_precompile([], raise_on_enter=True),
+    )
+    set_workers(2)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert calls == [8, 1]
+    assert resets == [True]
+    assert any("warming serially" in e for e in errors)
+
+
+def _record_vision(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(warmup, "_has_vision_graphs", lambda runner: True)
+    monkeypatch.setattr(
+        warmup, "_record_vision_graphs", lambda runner, sizes: recorded.append(list(sizes))
+    )
+    return recorded
+
+
+def test_parallel_precompile_also_warms_the_vision_graphs_twice(monkeypatch, set_workers) -> None:
+    _record_dummies(monkeypatch)
+    vision = _record_vision(monkeypatch)
+    resets = []
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
+    events = []
+    monkeypatch.setattr(warmup, "_parallel_precompile_module", lambda: _fake_precompile(events))
+    set_workers(2)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert events == [("fork", 2, True), ("check", 3), ("fork", 2, True), ("check", 3)]
+    assert vision == [[8, 1], [8, 1]]
+    assert resets == [True, True]
+
+
+def test_serial_warmup_records_the_vision_graphs_once(monkeypatch, set_workers) -> None:
+    _record_dummies(monkeypatch)
+    vision = _record_vision(monkeypatch)
+    set_workers(0)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert vision == [[8, 1]]
+
+
+def test_a_failed_parallel_vision_pass_records_serially(monkeypatch, set_workers) -> None:
+    _record_dummies(monkeypatch)
+    vision = _record_vision(monkeypatch)
+    resets = []
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
+    errors = []
+    monkeypatch.setattr(warmup.logger, "exception", lambda msg, *a: errors.append(msg % a))
+    events = []
+    fake = _fake_precompile(events, raise_on_call=2)
+    monkeypatch.setattr(warmup, "_parallel_precompile_module", lambda: fake)
+    set_workers(2)
+
+    warmup.run(_full_runner(buckets=(1, 8), max_reqs=2, max_tokens=8))
+
+    assert events == [("fork", 2, True), ("check", 3), ("fork", 2, True)]
+    assert vision == [[8, 1]]
+    assert resets == [True, True]
+    assert any("vision precompile failed" in e for e in errors)
 
 
 def test_run_warms_the_draft_batches_once(monkeypatch) -> None:

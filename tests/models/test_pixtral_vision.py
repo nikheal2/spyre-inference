@@ -240,6 +240,23 @@ def test_upstream_tower_contract_is_unchanged():
         assert f"self.{name} =" in init_src, f"upstream Pixtral no longer builds {name}"
 
 
+def test_encoder_graph_budgets_skip_the_sub_512_captures():
+    """A mini-budget capture costs about a full compile but only spares padding on a small
+    image, which instead pads up to 512 tokens at serving."""
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    model = SpyrePixtralForConditionalGeneration.__new__(SpyrePixtralForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.patches_per_token = MERGE**2
+    model.max_tokens_per_item = 3040
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32768))
+    budget_range = SpyrePixtralForConditionalGeneration.get_encoder_cudagraph_budget_range
+    assert budget_range(model, vllm_config) == (512, 3040)
+    # An engine whose largest item is under the floor keeps that item's budget as both ends.
+    model.max_tokens_per_item = 100
+    assert budget_range(model, vllm_config) == (100, 100)
+
+
 def test_registry_resolves_to_spyre_class_and_keeps_processor():
     from spyre_inference.models import spyre_models
     from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
