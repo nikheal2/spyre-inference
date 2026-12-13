@@ -28,10 +28,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from spyre_inference.v1.attention.backends.spyre_attn import (
-    SpyreAttentionImpl,
-    SpyrePagedKVCache,
-)
+from spyre_inference.v1.attention.backends.host_attn import HostAttentionBackendImpl
+from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 
 logger = init_logger(__name__)
 
@@ -101,8 +99,8 @@ def allocate_spyre_kv_caches(
     shared_layers: dict[str, str],
     device: torch.device,
     kernel_block_sizes: list[int] | None = None,
-) -> dict[str, SpyrePagedKVCache]:
-    """SpyrePagedKVCache pages per layer, at upstream's KVCacheTensor placement.
+) -> dict[str, Any]:
+    """KV pages per layer, at upstream's KVCacheTensor placement.
 
     Layers placed on the same bytes (layer ``l`` of every cache group) share one K/V pair,
     each viewing it in its own page shape. A Spyre tensor never spans the allocator's
@@ -114,9 +112,9 @@ def allocate_spyre_kv_caches(
         for layer_name in group.layer_names
     }
     num_blocks = kv_cache_config.num_blocks
-    pages_by_offset: dict[int, SpyrePagedKVCache] = {}
+    pages_by_offset: dict[int, Any] = {}
     claimed: set[tuple[int, int]] = set()
-    kv_caches: dict[str, SpyrePagedKVCache] = {}
+    kv_caches: dict[str, Any] = {}
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         for index, layer_name in enumerate(kv_cache_tensor.layers):
             group_id, spec = group_by_layer[layer_name]
@@ -131,7 +129,12 @@ def allocate_spyre_kv_caches(
             kernel_spec = cast(AttentionSpec, replace(spec, block_size=kernel_block_size))
             # A layer without an impl (fixture stubs) gets the default decoder layout.
             impl = getattr(static_ctx.get(layer_name), "impl", None)
-            impl_cls = type(impl) if isinstance(impl, SpyreAttentionImpl) else SpyreAttentionImpl
+            if isinstance(impl, HostAttentionBackendImpl):
+                impl_cls = HostAttentionBackendImpl
+            elif isinstance(impl, SpyreAttentionImpl):
+                impl_cls = type(impl)
+            else:
+                impl_cls = SpyreAttentionImpl
             offset = kv_cache_tensor.offset + index * kv_cache_tensor.layer_stride
             if (offset, group_id) in claimed:
                 raise RuntimeError(

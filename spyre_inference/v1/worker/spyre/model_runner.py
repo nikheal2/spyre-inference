@@ -31,10 +31,12 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from spyre_inference.v1.attention.backends.spyre_attn import (
-    SpyrePagedKVCache,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.spec_decode.config import validate_dflash_config
+from spyre_inference.v1.spec_decode.config import (
+    validate_dflash_config,
+    validate_nnpa_draft_config,
+)
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
@@ -48,12 +50,28 @@ class SpyreModelRunnerV2(GPUModelRunner):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         validate_dflash_config(vllm_config)
+        validate_nnpa_draft_config(vllm_config)
         super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
         if self.speculator is not None:
-            self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
+            if self.speculative_config.use_dflash():
+                self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
+            elif (
+                self.speculative_config.uses_draft_model()
+                and (getattr(vllm_config, "additional_config", None) or {}).get(
+                    "draft_device"
+                )
+                == "nnpa"
+            ):
+                from spyre_inference.v1.worker.spyre.nnpa_draft_speculator import (
+                    SpyreNnpaDraftSpeculator,
+                )
+
+                self.speculator = SpyreNnpaDraftSpeculator(
+                    vllm_config, self.device
+                )
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
-        self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
+        self.spyre_kv_caches: dict[str, Any] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
 

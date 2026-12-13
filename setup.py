@@ -118,7 +118,10 @@ class cmake_build_ext(build_ext):
             )
 
 
-ext_modules = [CMakeExtension("spyre_inference._C")]
+ext_modules = [
+    CMakeExtension("spyre_inference._C"),
+    CMakeExtension("spyre_inference._C_ZDNN"),
+]
 if platform.machine() == "x86_64":
     ext_modules.append(CMakeExtension("spyre_inference._C_AVX2"))
 

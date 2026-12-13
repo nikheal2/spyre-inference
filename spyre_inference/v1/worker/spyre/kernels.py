@@ -113,6 +113,7 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "mamba_utils.get_aligned_state_indices_multi_group_kernel": (
         "mamba prefix caching (mamba_cache_mode='align')"
     ),
+    "mamba_utils.batch_memcpy_kernel": "Mamba state updates",
     "mamba_utils.precopy_mamba_align_fused_kernel": (
         "mamba prefix caching (mamba_cache_mode='align')"
     ),

@@ -2313,6 +2313,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert key.device.type == kv_cache[0].device.type, (
             f"kv cache update source is on {key.device.type}, pages on {kv_cache[0].device.type}"
         )
+        # The input batch can be padded past the model's actual rows; keep the
+        # store aligned with the QKV source.
+        slot_mapping = [s[: key.shape[0]] for s in slot_mapping]
         k_rows, v_rows = self.kv_slot_views(kv_cache)
         k_scale, v_scale = self._kernel_kv_scales()
         self._reshape_fn(key, value, k_rows, v_rows, slot_mapping, k_scale=k_scale, v_scale=v_scale)

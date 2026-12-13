@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 import functools
 import importlib.metadata
 import multiprocessing
@@ -56,6 +57,17 @@ logger = init_logger(__name__)
 # --dtype bfloat16 included, so only a config edited after construction reaches it. Both are
 # 2 bytes wide, so every stick-alignment constant in this plugin holds for either.
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
+
+
+class _DraftDeviceAction(argparse.Action):
+    """Store the flag in ``additional_config`` under its dest without the ``_spyre_`` prefix."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        config = dict(getattr(namespace, "additional_config", None) or {})
+        config[self.dest.removeprefix("_spyre_")] = values
+        namespace.additional_config = config
+        if hasattr(namespace, self.dest):
+            delattr(namespace, self.dest)
 
 
 def _disable_torch_accelerator() -> None:
@@ -316,6 +328,31 @@ class TorchSpyrePlatform(CpuPlatform):
         # `register()` cyclically re-imports arg_utils during platform
         # discovery, and the swallowed ImportError silently downgrades us
         # to CpuPlatform.
+        if parser is not None and not getattr(parser, "_spyre_draft_device_added", False):
+            parser.add_argument(
+                "--draft-device",
+                choices=("nnpa",),
+                action=_DraftDeviceAction,
+                dest="_spyre_draft_device",
+                default=argparse.SUPPRESS,
+                help=(
+                    "Run the standalone draft on the host with its linears on the "
+                    "NNPA. Requires --speculative-config method='draft_model'."
+                ),
+            )
+            parser.add_argument(
+                "--draft-attention",
+                choices=("cpu", "nnpa"),
+                action=_DraftDeviceAction,
+                dest="_spyre_draft_attention",
+                default=argparse.SUPPRESS,
+                help=(
+                    "Where the NNPA draft computes attention (default cpu). nnpa runs "
+                    "QK^T, softmax and PV through zDNN. Requires --draft-device nnpa."
+                ),
+            )
+            parser._spyre_draft_device_added = True
+
         from vllm.engine.arg_utils import EngineArgs
 
         original = EngineArgs._set_default_max_num_seqs_and_batched_tokens_args
@@ -848,6 +885,8 @@ class TorchSpyrePlatform(CpuPlatform):
             "speculative decoding other than DFlash/XPress": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
+                and (getattr(vllm_config, "additional_config", None) or {}).get("draft_device")
+                != "nnpa"
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
