@@ -25,6 +25,7 @@ on Spyre.
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Any, Iterator
 
 import torch
@@ -48,6 +49,38 @@ from spyre_inference.v1.attention.backends.host_attn import (
 from spyre_inference.v1.spec_decode.config import draft_attention_on_nnpa
 
 logger = init_logger(__name__)
+
+
+def _size_host_threads(vllm_config: VllmConfig) -> None:
+    """Give the rank that runs the host draft a real share of the host CPUs.
+
+    Spyre's ``configure_threading`` divides the host core budget across the TP
+    workers (16 cores / 4 workers -> 4 threads each). Only rank 0 executes the
+    draft ``propose``; the other ranks just broadcast its result, so they leave
+    their host CPUs idle. A 3B decode on 4 threads is memory-bound and starves,
+    while the box has ~16 usable cores. Raise the pool on the draft rank only,
+    so the other workers keep their small pools and do not oversubscribe it.
+    ``SPYRE_DRAFT_THREADS`` overrides the default (half the physical cores).
+    """
+    try:
+        available = len(os.sched_getaffinity(0))
+    except AttributeError:
+        available = os.cpu_count() or torch.get_num_threads()
+    current = torch.get_num_threads()
+    target = int(os.environ.get("SPYRE_DRAFT_THREADS", "0")) or max(current, available // 2)
+    target = min(target, available) if available else target
+    rank = getattr(vllm_config.parallel_config, "rank", 0)
+    logger.info(
+        "host draft rank=%d torch_threads=%d target=%d cpu_count=%s affinity=%d OMP_NUM_THREADS=%s",
+        rank,
+        current,
+        target,
+        os.cpu_count(),
+        available,
+        os.environ.get("OMP_NUM_THREADS"),
+    )
+    if rank == 0 and target > current:
+        torch.set_num_threads(target)
 
 
 class _SingleTPGroup:
@@ -241,6 +274,7 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
     """Standalone AR draft on the host, with its linears on the NNPA."""
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+        _size_host_threads(vllm_config)
         super().__init__(vllm_config, device)
         self._tp_group: Any = None
         self._tp_rank = 0

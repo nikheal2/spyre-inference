@@ -173,10 +173,14 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         return 0
 
     def _sdpa(self, q, k, v, *, is_causal: bool, attn_mask=None):
-        if q.dtype != k.dtype:
-            q = q.to(k.dtype)
-        if v.dtype != k.dtype:
-            v = v.to(k.dtype)
+        # CPU fp16 matmul is emulated: the O(L^2) prefill attention in fp16 runs
+        # ~44x slower than fp32 (4k tokens: 15.7s vs 0.35s per layer), which
+        # dominates the host draft's prompt prefill. The attention math always
+        # runs in fp32; callers cast the result back to the model dtype.
+        compute = torch.float32
+        q = q.to(compute)
+        k = k.to(compute)
+        v = v.to(compute)
         gqa = self.num_heads != self.num_kv_heads
         try:
             return F.scaled_dot_product_attention(
