@@ -198,7 +198,7 @@ def validate_nnpa_draft_config(config) -> None:
         )
     if spec.draft_sample_method != "greedy":
         raise ValueError("additional_config['draft_device'] uses greedy draft proposals")
-    if spec.use_heterogeneous_vocab:
+    if getattr(spec, "use_heterogeneous_vocab", False):
         raise ValueError("additional_config['draft_device'] requires the target vocabulary")
     if config.model_config.is_multimodal_model or draft.is_multimodal_model:
         raise ValueError("additional_config['draft_device'] supports text-only models")

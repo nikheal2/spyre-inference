@@ -328,7 +328,9 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         kt = k.permute(0, 2, 3, 1).reshape(-1, self.head_size, width)
         v = v.transpose(1, 2).reshape(-1, width, self.head_size)
         mask = mask.repeat_interleave(self.num_kv_heads, dim=0)
-        attended = nnpa_attention(q.contiguous(), kt, v, mask)
+        attended = nnpa_attention(
+            q.contiguous(), kt.contiguous(), v.contiguous(), mask.contiguous()
+        )
         output[index] = attended.view(num_rows, self.num_heads, self.head_size).to(output.dtype)
 
     def forward(

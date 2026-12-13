@@ -37,6 +37,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader import get_model
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as standalone_ar
 
 from spyre_inference.custom_ops.nnpa_linear import NnpaLinearMethod
@@ -202,6 +203,40 @@ def _torch_prepare_prefill_inputs(
     return total_expanded
 
 
+class _EagerDraftBatchDispatch:
+    """Stand-in for a CUDA-graph manager: the draft runs every step eagerly.
+
+    Upstream's speculator always asks a cudagraph manager to size the batch and
+    dispatches its prefill/decode through ``dispatch_cg_and_sync_dp``. Spyre has
+    no CUDA graphs, so this returns an eager descriptor and never replays."""
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int = 0,
+        max_query_len: int | None = None,
+    ) -> BatchExecutionDescriptor:
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=num_active_loras,
+        )
+
+    def specialize_spec_tokens(
+        self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
+    ) -> BatchExecutionDescriptor:
+        return desc
+
+    def run_pw_graph(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the Spyre draft does not replay CUDA graphs")
+
+    def run_fullgraph(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the Spyre draft does not replay CUDA graphs")
+
+
 class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
     """Standalone AR draft on the host, with its linears on the NNPA."""
 
@@ -219,7 +254,10 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
         return self._draft_vllm_config
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        pass
+        # Upstream builds CUDA-graph managers here; Spyre runs the draft eagerly,
+        # so install stubs that dispatch an eager batch descriptor instead.
+        self.prefill_cudagraph_manager = _EagerDraftBatchDispatch()  # ty: ignore[invalid-assignment]
+        self.decode_cudagraph_manager = _EagerDraftBatchDispatch()  # ty: ignore[invalid-assignment]
 
     def capture(self) -> None:
         pass

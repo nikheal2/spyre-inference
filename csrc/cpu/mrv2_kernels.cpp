@@ -222,6 +222,60 @@ void mrv2_prepare_prefill_inputs(
   }
 }
 
+// Step-0 input preparation for the standalone AR speculator. Each request's
+// accepted tokens are followed by one correction token, then the rejected slots.
+void mrv2_prepare_prefill_inputs_spec(
+    std::vector<int64_t> grid, const torch::Tensor& target_input_ids_ptr,
+    const torch::Tensor& target_positions_ptr, const torch::Tensor& last_sampled_ptr,
+    const torch::Tensor& idx_mapping_ptr, const torch::Tensor& out_input_ids_ptr,
+    const torch::Tensor& out_positions_ptr, const torch::Tensor& last_token_indices_ptr,
+    const torch::Tensor& out_query_start_loc_ptr, const torch::Tensor& out_seq_lens_ptr,
+    const torch::Tensor& query_start_loc_ptr, const torch::Tensor& seq_lens_ptr,
+    const torch::Tensor& num_rejected_ptr, int64_t max_num_reqs,
+    int64_t max_model_len, int64_t BLOCK_SIZE) {
+  const Ints target_ids(target_input_ids_ptr), target_pos(target_positions_ptr),
+      last_sampled(last_sampled_ptr), idx(idx_mapping_ptr), out_ids(out_input_ids_ptr),
+      out_pos(out_positions_ptr), last_tok(last_token_indices_ptr),
+      out_qsl(out_query_start_loc_ptr), out_seq_lens(out_seq_lens_ptr),
+      qsl(query_start_loc_ptr), seq_lens(seq_lens_ptr), num_rejected(num_rejected_ptr);
+  const int64_t num_reqs = grid[0];
+  for (int64_t req_idx = 0; req_idx < num_reqs; ++req_idx) {
+    const int64_t req_state_idx = idx[req_idx];
+    const int64_t q_start = qsl[req_idx];
+    const int64_t q_next = qsl[req_idx + 1];
+    const int64_t seq_len = seq_lens[req_idx];
+    const int64_t rejected = num_rejected[req_idx];
+    const int64_t num_valid = q_next - q_start - rejected;
+    const int64_t correction_token = last_sampled[req_state_idx];
+    const int64_t start_pos = target_pos[q_start];
+    const int64_t out_start = q_start + req_idx;
+    const int64_t total_out = q_next - q_start + 1;
+    for (int64_t j = 0; j < total_out; ++j) {
+      // Accepted tokens, then the correction token, then zeros for rejected slots.
+      int64_t token = 0;
+      if (j < num_valid)
+        token = target_ids[q_start + j];
+      else if (j == num_valid)
+        token = correction_token;
+      out_ids.set(out_start + j, token);
+      out_pos.set(out_start + j, std::min(start_pos + j, max_model_len - 1));
+    }
+    last_tok.set(req_idx, out_start + num_valid);
+    out_qsl.set(req_idx, out_start);
+    out_seq_lens.set(req_idx, std::min(seq_len + 1, max_model_len));
+    if (req_idx == num_reqs - 1) {
+      const int64_t total_expanded = out_start + total_out;
+      out_qsl.set(num_reqs, total_expanded);
+      for (int64_t i = num_reqs + 1; i <= max_num_reqs; ++i)
+        out_qsl.set(i, total_expanded);
+      for (int64_t i = num_reqs; i < max_num_reqs; ++i) {
+        out_seq_lens.set(i, 0);
+        last_tok.set(i, 0);
+      }
+    }
+  }
+}
+
 void mrv2_prepare_pos_seq_lens(std::vector<int64_t> grid, const torch::Tensor& pos_ptr,
                                const torch::Tensor& seq_lens_ptr,
                                const torch::Tensor& idx_mapping_ptr,
@@ -2049,6 +2103,8 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_draft_step", torch::kCPU, &mrv2_draft_step);
   ops.def("mrv2_prepare_prefill_inputs(int[] grid, Tensor input_ids_ptr, Tensor next_prefill_tokens_ptr, int next_prefill_tokens_stride, int num_lookahead, Tensor idx_mapping_ptr, Tensor query_start_loc_ptr, Tensor all_token_ids_ptr, int all_token_ids_stride, Tensor prefill_lens_ptr, Tensor num_computed_tokens_ptr, int BLOCK_SIZE, int LOOKAHEAD_BLOCK) -> ()");
   ops.impl("mrv2_prepare_prefill_inputs", torch::kCPU, &mrv2_prepare_prefill_inputs);
+  ops.def("mrv2_prepare_prefill_inputs_spec(int[] grid, Tensor target_input_ids_ptr, Tensor target_positions_ptr, Tensor last_sampled_ptr, Tensor idx_mapping_ptr, Tensor out_input_ids_ptr, Tensor out_positions_ptr, Tensor last_token_indices_ptr, Tensor out_query_start_loc_ptr, Tensor out_seq_lens_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, Tensor num_rejected_ptr, int max_num_reqs, int max_model_len, int BLOCK_SIZE) -> ()");
+  ops.impl("mrv2_prepare_prefill_inputs_spec", torch::kCPU, &mrv2_prepare_prefill_inputs_spec);
   ops.def("mrv2_prepare_pos_seq_lens(int[] grid, Tensor pos_ptr, Tensor seq_lens_ptr, Tensor idx_mapping_ptr, Tensor query_start_loc_ptr, Tensor num_computed_tokens_ptr, int max_num_reqs, int BLOCK_SIZE) -> ()");
   ops.impl("mrv2_prepare_pos_seq_lens", torch::kCPU, &mrv2_prepare_pos_seq_lens);
   ops.def("mrv2_combine_sampled_and_draft_tokens(int[] grid, Tensor input_ids_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_tokens_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, Tensor prefill_len_ptr, Tensor draft_tokens_ptr, int draft_tokens_stride, Tensor cu_num_logits_ptr, Tensor logits_indices_ptr, int BLOCK_SIZE, int NUM_NEW_SAMPLED_TOKENS) -> ()");
