@@ -137,6 +137,62 @@ def test_nnpa_rows_match_oracle_with_reference_kernel(monkeypatch, sliding_windo
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
+def _run_single_decode(sliding_window: int | None):
+    # One request decoding one token after 5 cached ones: takes the
+    # single-row path that casts straight into the operand.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 4, 2, 8, 4
+    impl = HostAttentionBackendImpl(
+        num_heads=num_heads,
+        head_size=head_size,
+        scale=head_size**-0.5,
+        num_kv_heads=num_kv_heads,
+        sliding_window=sliding_window,
+        use_nnpa=True,
+    )
+    spec = SimpleNamespace(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=torch.float32,
+    )
+    key_cache, value_cache = impl.allocate_pages(2, cast(AttentionSpec, spec), torch.device("cpu"))
+    key_cache.normal_()
+    value_cache.normal_()
+
+    query = torch.randn(1, num_heads, head_size)
+    key = torch.randn(1, num_kv_heads, head_size)
+    value = torch.randn(1, num_kv_heads, head_size)
+    output = torch.zeros(1, num_heads, head_size)
+    metadata = HostAttentionMetadata(
+        num_actual_tokens=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([6], dtype=torch.int32),
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        slot_mapping=torch.tensor([5], dtype=torch.int64),
+        max_query_len=1,
+    )
+    impl.forward(None, query, key, value, (key_cache, value_cache), metadata, output)
+
+    keys = key_cache.view(1, 8, num_kv_heads, head_size)
+    values = value_cache.view(1, 8, num_kv_heads, head_size)
+    first = max(0, 6 - sliding_window) if sliding_window else 0
+    k = keys[0, first:6].repeat_interleave(2, dim=1).transpose(0, 1)
+    v = values[0, first:6].repeat_interleave(2, dim=1).transpose(0, 1)
+    expected = F.scaled_dot_product_attention(
+        query[0].unsqueeze(1), k, v, scale=head_size**-0.5
+    ).squeeze(1)
+    return output[0], expected
+
+
+@pytest.mark.parametrize("sliding_window", [None, 3])
+def test_nnpa_single_decode_matches_oracle(monkeypatch, sliding_window):
+    monkeypatch.setattr(host_attn, "nnpa_attention_available", lambda: True)
+    monkeypatch.setattr(host_attn, "nnpa_attention", _reference_attention)
+    actual, expected = _run_single_decode(sliding_window)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.skipif(not nnpa_attention_available(), reason="zDNN NNPA is unavailable")
 @pytest.mark.parametrize("sliding_window", [None, 3])
 def test_nnpa_attention_matches_oracle(sliding_window):

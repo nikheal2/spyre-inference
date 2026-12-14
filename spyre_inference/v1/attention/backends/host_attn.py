@@ -307,33 +307,56 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         num_rows = len(rows)
         group = self.num_heads // self.num_kv_heads
 
-        k = torch.zeros((num_rows, width, self.num_kv_heads, self.head_size), dtype=torch.float32)
-        v = torch.zeros_like(k)
-        mask = torch.full((num_rows, width), _NNPA_MASKED, dtype=torch.float32)
-        row = 0
-        for req, start, end, seq_len in requests:
-            # Gather the request's keys once; its rows slice their own window.
-            lo = self._window_start(seq_len - (end - start) + 1)
-            req_k = self._gather(key_cache, block_table, req, seq_len, block_size, lo)
-            req_v = self._gather(value_cache, block_table, req, seq_len, block_size, lo)
-            for _ in range(end - start):
-                _, first, key_end = rows[row]
-                n = key_end - first
-                k[row, :n] = req_k[first - lo : key_end - lo]
-                v[row, :n] = req_v[first - lo : key_end - lo]
-                mask[row, :n] = 0.0
-                row += 1
+        if num_rows == 1:
+            # One visible key per row means the whole operand is the row: cast
+            # straight into it instead of allocating a buffer and copying.
+            req, _, _, seq_len = requests[0]
+            lo = self._window_start(seq_len)
+            rk = self._gather(key_cache, block_table, req, seq_len, block_size, lo)
+            rv = self._gather(value_cache, block_table, req, seq_len, block_size, lo)
+            kt = rk.permute(1, 2, 0).to(torch.float32).unsqueeze(0)
+            vt = rv.permute(1, 0, 2).to(torch.float32).unsqueeze(0)
+            mask = torch.zeros((1, width), dtype=torch.float32)
+        else:
+            # Permute and cast in one pass; leave the padding uninitialised and
+            # zero only the lanes a row leaves uncovered.
+            kt = torch.empty(
+                (num_rows, self.num_kv_heads, self.head_size, width), dtype=torch.float32
+            )
+            vt = torch.empty(
+                (num_rows, self.num_kv_heads, width, self.head_size), dtype=torch.float32
+            )
+            mask = torch.full((num_rows, width), _NNPA_MASKED, dtype=torch.float32)
+            row = 0
+            for req, start, end, seq_len in requests:
+                # Gather the request's keys once; its rows slice their own window.
+                lo = self._window_start(seq_len - (end - start) + 1)
+                req_k = self._gather(key_cache, block_table, req, seq_len, block_size, lo)
+                req_v = self._gather(value_cache, block_table, req, seq_len, block_size, lo)
+                for _ in range(end - start):
+                    _, first, key_end = rows[row]
+                    n = key_end - first
+                    kt[row, :, :, :n] = req_k[first - lo : key_end - lo].permute(1, 2, 0).to(
+                        torch.float32
+                    )
+                    vt[row, :, :n, :] = req_v[first - lo : key_end - lo].permute(1, 0, 2).to(
+                        torch.float32
+                    )
+                    if n < width:
+                        kt[row, :, :, n:] = 0.0
+                        vt[row, :, n:, :] = 0.0
+                    mask[row, :n] = 0.0
+                    row += 1
 
         index = torch.tensor([out for out, _, _ in rows], dtype=torch.long)
         q = (query.index_select(0, index).float() * self.scale).view(
             num_rows * self.num_kv_heads, group, self.head_size
         )
-        # [row, key, kv_head, dim] -> stacks of [dim, key] and [key, dim] per (row, kv_head).
-        kt = k.permute(0, 2, 3, 1).reshape(-1, self.head_size, width)
-        v = v.transpose(1, 2).reshape(-1, width, self.head_size)
+        kt = kt.reshape(-1, self.head_size, width)
+        vt = vt.reshape(-1, width, self.head_size)
         mask = mask.repeat_interleave(self.num_kv_heads, dim=0)
         attended = nnpa_attention(
-            q.contiguous(), kt.contiguous(), v.contiguous(), mask.contiguous()
+            q.contiguous(), kt.contiguous(), vt.contiguous(), mask.contiguous()
         )
         output[index] = attended.view(num_rows, self.num_heads, self.head_size).to(output.dtype)
 
