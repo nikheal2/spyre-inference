@@ -218,11 +218,15 @@ uint8_t* aligned_workspace(int64_t bytes) {
 
 bool zdnn_is_available() { return zdnn_is_nnpa_installed(); }
 
+namespace {
+
 // weight : [N, K]
 // bias   : [N]
+// scale  : optional [K] per-input-channel multiplier folded into the weight
 // return : uint8 [packed_weight_bytes(N, K)], 4K aligned
-at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
-                                      const std::optional<at::Tensor>& bias) {
+at::Tensor convert_weight_packed_impl(
+    const at::Tensor& weight, const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale) {
   TORCH_CHECK(zdnn_is_nnpa_installed(), "zDNN linear: NNPA is not available");
   TORCH_CHECK(weight.dim() == 2, "zDNN linear: weight must be 2D");
   const int64_t N = weight.size(0);
@@ -253,7 +257,14 @@ at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
     for (int64_t g = begin; g < end; g += groups_per_chunk) {
       const int64_t n0 = g * kStickCols;
       const int64_t n = std::min({n_chunk, (end - g) * kStickCols, N - n0});
-      const at::Tensor w = weight.narrow(0, n0, n).t().contiguous();
+      at::Tensor w = weight.narrow(0, n0, n).t().contiguous();
+      if (scale.has_value()) {
+        // Fold a preceding RMSNorm's per-channel scale into the weight so the
+        // forward only needs the per-row 1/rms factor.
+        w = (w.to(at::kFloat) * scale->to(at::kFloat).unsqueeze(1))
+                .to(weight.scalar_type())
+                .contiguous();
+      }
       ZTensor zw(ZDNN_2D, type, w_base + g * stick_bytes(K, kStickCols), false,
                  K, n);
       TORCH_CHECK(static_cast<int64_t>(zw.zt.buffer_size) == stick_bytes(K, n),
@@ -268,11 +279,10 @@ at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
   return packed;
 }
 
-// out    : [M, N]
-// mat1   : [M, K]
-// packed : zdnn_convert_weight_packed(weight [N, K], bias)
-void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
-                               const at::Tensor& packed, int64_t N) {
+// Shared checks for a packed-weight GEMM writing ``out`` of width ``out_cols``
+// (equal to N for the plain paths, N/2 for the gated path).
+void check_linear_inputs(const at::Tensor& out, const at::Tensor& mat1,
+                         const at::Tensor& packed, int64_t N, int64_t out_cols) {
   TORCH_CHECK(mat1.dim() == 2 && out.dim() == 2,
               "zDNN linear: mat1 and out must be 2D");
   TORCH_CHECK(mat1.stride(-1) == 1 && out.stride(-1) == 1,
@@ -281,107 +291,404 @@ void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
               "zDNN linear: out and mat1 must share a dtype");
   const int64_t M = mat1.size(0);
   const int64_t K = mat1.size(1);
-  TORCH_CHECK(out.size(0) == M && out.size(1) == N,
-              "zDNN linear: out must be [M, N]");
+  TORCH_CHECK(out.size(0) == M && out.size(1) == out_cols,
+              "zDNN linear: out must be [M, ", out_cols, "]");
   TORCH_CHECK(packed.numel() == packed_weight_bytes(N, K),
               "zDNN linear: packed weight does not match N=", N, ", K=", K);
   TORCH_CHECK(reinterpret_cast<uintptr_t>(packed.data_ptr()) % kPageBytes == 0,
               "zDNN linear: packed weight must be 4K aligned");
-  if (M == 0) {
-    return;
-  }
+}
 
-  uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
-  uint8_t* b_base = w_base + stick_bytes(K, N);
-  const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
+struct SlicePlan {
+  int64_t rows;
+  int64_t num_slices;
+  int64_t slices_per_call;
+  int64_t a_slice_bytes;
+  int64_t a_bytes;
+};
+
+// Slice M into stacked row blocks: one per thread, each a multiple of the
+// 32-row stick height and within the NNPA dimension/size limits. ``width`` is
+// the widest per-issue output block.
+SlicePlan plan_slices(int64_t M, int64_t K, int64_t width) {
   const auto& limits = nnpa_limits();
-  const int64_t n_chunk = std::min(max_n_chunk(K), N);
-
-  // Slice M into stacked row blocks: one per thread, each a multiple of the
-  // 32-row stick height and within the NNPA dimension/size limits.
   const int64_t max_rows =
       std::min(limits.max_dim, limits.max_bytes /
                                    std::max(stick_bytes(kStickRows, K),
-                                            stick_bytes(kStickRows, n_chunk)) *
+                                            stick_bytes(kStickRows, width)) *
                                    kStickRows) /
       kStickRows * kStickRows;
   TORCH_CHECK(max_rows >= kStickRows, "zDNN linear: shape exceeds NNPA limits");
-  const int64_t rows =
-      std::min(max_rows, div_up(div_up(M, at::get_num_threads()), kStickRows) *
-                             kStickRows);
-  const int64_t num_slices = div_up(M, rows);
-  const int64_t a_slice_bytes = stick_bytes(rows, K);
-  const int64_t slices_per_call = std::min(
-      {num_slices, limits.max_dim,
-       limits.max_bytes / std::max(a_slice_bytes, stick_bytes(rows, n_chunk))});
+  SlicePlan p;
+  p.rows = std::min(
+      max_rows, div_up(div_up(M, at::get_num_threads()), kStickRows) * kStickRows);
+  p.num_slices = div_up(M, p.rows);
+  p.a_slice_bytes = stick_bytes(p.rows, K);
+  p.slices_per_call = std::min(
+      {p.num_slices, limits.max_dim,
+       limits.max_bytes / std::max(p.a_slice_bytes, stick_bytes(p.rows, width))});
+  p.a_bytes = p.slices_per_call * p.a_slice_bytes;
+  return p;
+}
 
-  const int64_t a_bytes = slices_per_call * a_slice_bytes;
-  uint8_t* a_buf =
-      aligned_workspace(a_bytes + slices_per_call * stick_bytes(rows, n_chunk));
-  uint8_t* o_buf = a_buf + a_bytes;
+// Stickifies activation slices [s0, s0+S) into a_buf, padding a slice's tail
+// rows with zeros when it runs past M.
+void stickify_slices(int64_t s0, int64_t S, const SlicePlan& p, int64_t M,
+                     int64_t K, int64_t elem, int64_t x_row_bytes,
+                     const uint8_t* x_ptr, uint8_t* a_buf,
+                     zdnn_data_types type) {
+  at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
+    std::vector<uint8_t> padded;
+    for (int64_t s = begin; s < end; ++s) {
+      const int64_t r0 = (s0 + s) * p.rows;
+      const int64_t r = std::min(p.rows, M - r0);
+      const uint8_t* src = x_ptr + r0 * x_row_bytes;
+      if (r < p.rows || x_row_bytes != K * elem) {
+        padded.assign(p.rows * K * elem, 0);
+        for (int64_t i = 0; i < r; ++i) {
+          std::memcpy(padded.data() + i * K * elem, src + i * x_row_bytes,
+                      K * elem);
+        }
+        src = padded.data();
+      }
+      ZTensor za(ZDNN_2D, type, a_buf + s * p.a_slice_bytes, false, p.rows, K);
+      check_activation_stickify(
+          zdnn_transform_ztensor(&za.zt, const_cast<uint8_t*>(src)), src,
+          p.rows * K, type);
+    }
+  });
+}
+
+template <typename T>
+void row_inv_rms_typed(const T* x, int64_t M, int64_t K, int64_t stride,
+                       double eps, float* out) {
+  at::parallel_for(0, M, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const T* row = x + i * stride;
+      double ss = 0.0;
+      for (int64_t j = 0; j < K; ++j) {
+        const double v = static_cast<double>(static_cast<float>(row[j]));
+        ss += v * v;
+      }
+      out[i] = static_cast<float>(1.0 / std::sqrt(ss / double(K) + eps));
+    }
+  });
+}
+
+// Per-row 1/rms(eps) of mat1, the factor an RMSNorm whose per-channel scale was
+// folded into the weight still applies. Avoids ATen ops so it is callable from
+// any thread, and reads mat1 directly through its row stride.
+std::vector<float> row_inv_rms(const at::Tensor& mat1, double eps) {
+  const int64_t M = mat1.size(0), K = mat1.size(1);
+  const int64_t stride = mat1.stride(0);
+  std::vector<float> out(M);
+  switch (mat1.scalar_type()) {
+    case at::kHalf:
+      row_inv_rms_typed(reinterpret_cast<const c10::Half*>(mat1.data_ptr()), M,
+                        K, stride, eps, out.data());
+      break;
+    case at::kBFloat16:
+      row_inv_rms_typed(
+          reinterpret_cast<const c10::BFloat16*>(mat1.data_ptr()), M, K, stride,
+          eps, out.data());
+      break;
+    default:
+      row_inv_rms_typed(reinterpret_cast<const float*>(mat1.data_ptr()), M, K,
+                        stride, eps, out.data());
+  }
+  return out;
+}
+
+template <typename T>
+void epi_scale_cols(const uint8_t* src, uint8_t* dst, int64_t r, int64_t n,
+                    int64_t c0, int64_t c1, const float* inv,
+                    int64_t dst_row_bytes) {
+  const T* s = reinterpret_cast<const T*>(src);
+  T* d = reinterpret_cast<T*>(dst);
+  const int64_t dstride = dst_row_bytes / static_cast<int64_t>(sizeof(T));
+  for (int64_t i = 0; i < r; ++i) {
+    const float k = inv[i];
+    for (int64_t j = c0; j < c1; ++j) {
+      d[i * dstride + j] = static_cast<T>(static_cast<float>(s[i * n + j]) * k);
+    }
+  }
+}
+
+void epi_scale(const uint8_t* src, uint8_t* dst, int64_t r, int64_t n, int64_t c0,
+               int64_t c1, const float* inv, at::ScalarType dt,
+               int64_t dst_row_bytes) {
+  switch (dt) {
+    case at::kHalf:
+      epi_scale_cols<c10::Half>(src, dst, r, n, c0, c1, inv, dst_row_bytes);
+      break;
+    case at::kBFloat16:
+      epi_scale_cols<c10::BFloat16>(src, dst, r, n, c0, c1, inv, dst_row_bytes);
+      break;
+    default:
+      epi_scale_cols<float>(src, dst, r, n, c0, c1, inv, dst_row_bytes);
+  }
+}
+
+template <typename T>
+void epi_gate_cols(const uint8_t* gsrc, const uint8_t* usrc, uint8_t* dst,
+                   int64_t r, int64_t n, int64_t c0, int64_t c1,
+                   const float* inv, int64_t dst_row_bytes) {
+  const T* g = reinterpret_cast<const T*>(gsrc);
+  const T* u = reinterpret_cast<const T*>(usrc);
+  T* d = reinterpret_cast<T*>(dst);
+  const int64_t dstride = dst_row_bytes / static_cast<int64_t>(sizeof(T));
+  for (int64_t i = 0; i < r; ++i) {
+    const float k = inv[i];
+    for (int64_t j = c0; j < c1; ++j) {
+      const float gv = static_cast<float>(g[i * n + j]) * k;
+      const float uv = static_cast<float>(u[i * n + j]) * k;
+      d[i * dstride + j] = static_cast<T>(gv / (1.0f + std::exp(-gv)) * uv);
+    }
+  }
+}
+
+void epi_gate(const uint8_t* gsrc, const uint8_t* usrc, uint8_t* dst, int64_t r,
+              int64_t n, int64_t c0, int64_t c1, const float* inv,
+              at::ScalarType dt, int64_t dst_row_bytes) {
+  switch (dt) {
+    case at::kHalf:
+      epi_gate_cols<c10::Half>(gsrc, usrc, dst, r, n, c0, c1, inv,
+                               dst_row_bytes);
+      break;
+    case at::kBFloat16:
+      epi_gate_cols<c10::BFloat16>(gsrc, usrc, dst, r, n, c0, c1, inv,
+                                   dst_row_bytes);
+      break;
+    default:
+      epi_gate_cols<float>(gsrc, usrc, dst, r, n, c0, c1, inv, dst_row_bytes);
+  }
+}
+
+// Applies the folded-RMSNorm / SiLU-gate epilogue to the unstickified slices in
+// ``buf`` (and ``ubuf`` for the gated path). Each slice is [rows, n]; columns
+// are split into 256-wide tiles so the epilogue spreads across every thread
+// even when there is a single 32-row slice (decode batches).
+void run_epilogue(const uint8_t* buf, const uint8_t* ubuf, uint8_t* out_ptr,
+                  int64_t s0, int64_t S, int64_t rows, int64_t M, int64_t n,
+                  int64_t n0, int64_t elem, int64_t out_row_bytes,
+                  const float* inv, at::ScalarType dt, bool gated) {
+  constexpr int64_t kTile = 256;
+  const int64_t ctiles = div_up(n, kTile);
+  at::parallel_for(0, S * ctiles, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t t = begin; t < end; ++t) {
+      const int64_t s = t / ctiles;
+      const int64_t c0 = (t - s * ctiles) * kTile;
+      const int64_t c1 = std::min(c0 + kTile, n);
+      const int64_t r0 = (s0 + s) * rows;
+      const int64_t r = std::min(rows, M - r0);
+      const uint8_t* sp = buf + s * rows * n * elem;
+      uint8_t* dst = out_ptr + r0 * out_row_bytes + n0 * elem;
+      if (gated) {
+        const uint8_t* up = ubuf + s * rows * n * elem;
+        epi_gate(sp, up, dst, r, n, c0, c1, inv + r0, dt, out_row_bytes);
+      } else {
+        epi_scale(sp, dst, r, n, c0, c1, inv + r0, dt, out_row_bytes);
+      }
+    }
+  });
+}
+
+// Shared GEMM: out = mat1 @ Wᵀ + b. When ``inv_rms`` is non-null each output
+// row is multiplied by inv_rms[row] during the unstick (the per-row factor of
+// an RMSNorm whose per-channel scale was folded into the weight at pack time).
+void linear_core(const at::Tensor& out, const at::Tensor& mat1,
+                 const at::Tensor& packed, int64_t N, const float* inv_rms) {
+  const int64_t M = mat1.size(0);
+  const int64_t K = mat1.size(1);
+  const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
+  const int64_t n_chunk = std::min(max_n_chunk(K), N);
+  const SlicePlan p = plan_slices(M, K, n_chunk);
+  uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
+  uint8_t* b_base = w_base + stick_bytes(K, N);
   const int64_t elem = mat1.element_size();
+  const int64_t o_bytes = p.slices_per_call * stick_bytes(p.rows, n_chunk);
+  const int64_t n_bytes =
+      inv_rms != nullptr ? p.slices_per_call * p.rows * n_chunk * elem : 0;
+  uint8_t* a_buf = aligned_workspace(p.a_bytes + o_bytes + n_bytes);
+  uint8_t* o_buf = a_buf + p.a_bytes;
+  uint8_t* n_buf = o_buf + o_bytes;
   const uint8_t* x_ptr = static_cast<const uint8_t*>(mat1.data_ptr());
   const int64_t x_row_bytes = mat1.stride(0) * elem;
   uint8_t* out_ptr = static_cast<uint8_t*>(out.data_ptr());
   const int64_t out_row_bytes = out.stride(0) * elem;
 
-  for (int64_t s0 = 0; s0 < num_slices; s0 += slices_per_call) {
-    const int64_t S = std::min(slices_per_call, num_slices - s0);
+  for (int64_t s0 = 0; s0 < p.num_slices; s0 += p.slices_per_call) {
+    const int64_t S = std::min(p.slices_per_call, p.num_slices - s0);
+    stickify_slices(s0, S, p, M, K, elem, x_row_bytes, x_ptr, a_buf, type);
 
-    // Worker threads do not inherit InferenceMode, so ATen ops on the
-    // caller's tensors are avoided inside parallel regions.
-    at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
-      std::vector<uint8_t> padded;
-      for (int64_t s = begin; s < end; ++s) {
-        const int64_t r0 = (s0 + s) * rows;
-        const int64_t r = std::min(rows, M - r0);
-        const uint8_t* src = x_ptr + r0 * x_row_bytes;
-        if (r < rows || x_row_bytes != K * elem) {
-          padded.assign(rows * K * elem, 0);
-          for (int64_t i = 0; i < r; ++i) {
-            std::memcpy(padded.data() + i * K * elem, src + i * x_row_bytes,
-                        K * elem);
-          }
-          src = padded.data();
-        }
-        ZTensor za(ZDNN_2D, type, a_buf + s * a_slice_bytes, false, rows, K);
-        check_activation_stickify(
-            zdnn_transform_ztensor(&za.zt, const_cast<uint8_t*>(src)), src,
-            rows * K, type);
-      }
-    });
-
-    ZTensor za(ZDNN_3DS, type, a_buf, true, S, rows, K);
+    ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
     for (int64_t n0 = 0; n0 < N; n0 += n_chunk) {
       const int64_t n = std::min(n_chunk, N - n0);
       const int64_t g = n0 / kStickCols;
       ZTensor zw(ZDNN_2D, type, w_base + g * stick_bytes(K, kStickCols), true,
                  K, n);
       ZTensor zb(ZDNN_1D, type, b_base + g * kPageBytes, true, n);
-      ZTensor zo(ZDNN_3DS, type, o_buf, false, S, rows, n);
+      ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
       ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zw.zt, &zb.zt,
                                       MATMUL_BCAST_OP_ADDITION, &zo.zt));
 
-      const int64_t o_slice_bytes = stick_bytes(rows, n);
+      const int64_t o_slice_bytes = stick_bytes(p.rows, n);
+      // Worker threads do not inherit InferenceMode, so ATen ops on the
+      // caller's tensors are avoided inside parallel regions.
       at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
         std::vector<uint8_t> dst;
         for (int64_t s = begin; s < end; ++s) {
-          const int64_t r0 = (s0 + s) * rows;
-          const int64_t r = std::min(rows, M - r0);
-          uint8_t* out_rows = out_ptr + r0 * out_row_bytes + n0 * elem;
-          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, rows, n);
-          if (r == rows && n * elem == out_row_bytes) {
-            check_output_unstick(zdnn_transform_origtensor(&zs.zt, out_rows));
-          } else {
-            dst.resize(rows * n * elem);
-            check_output_unstick(zdnn_transform_origtensor(&zs.zt, dst.data()));
+          const int64_t r0 = (s0 + s) * p.rows;
+          const int64_t r = std::min(p.rows, M - r0);
+          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
+          uint8_t* slot =
+              inv_rms != nullptr ? n_buf + s * p.rows * n * elem : nullptr;
+          if (inv_rms == nullptr && r == p.rows && n * elem == out_row_bytes) {
+            check_output_unstick(zdnn_transform_origtensor(
+                &zs.zt, out_ptr + r0 * out_row_bytes + n0 * elem));
+            continue;
+          }
+          uint8_t* dest = slot;
+          if (dest == nullptr) {
+            dst.resize(p.rows * n * elem);
+            dest = dst.data();
+          }
+          check_output_unstick(zdnn_transform_origtensor(&zs.zt, dest));
+          if (inv_rms == nullptr) {
+            uint8_t* out_rows = out_ptr + r0 * out_row_bytes + n0 * elem;
             for (int64_t i = 0; i < r; ++i) {
               std::memcpy(out_rows + i * out_row_bytes,
-                          dst.data() + i * n * elem, n * elem);
+                          dest + i * n * elem, n * elem);
             }
           }
         }
       });
+      if (inv_rms != nullptr) {
+        run_epilogue(n_buf, nullptr, out_ptr, s0, S, p.rows, M, n, n0, elem,
+                     out_row_bytes, inv_rms, mat1.scalar_type(), false);
+      }
     }
   }
+}
+
+// Gated MLP epilogue: the weight is [2H, K] with the gate in rows [0, H) and the
+// up projection in [H, 2H); out[m, i] = silu(gate[m, i]) * up[m, i], each
+// pre-activation scaled by the folded RMSNorm's per-row 1/rms. Issuing the two
+// halves per column block keeps only a single [rows, n] temp, never the [M, 2H]
+// pre-activation.
+void gated_impl(const at::Tensor& out, const at::Tensor& mat1,
+                const at::Tensor& packed, int64_t N, double eps) {
+  TORCH_CHECK(N % 2 == 0, "zDNN linear: gated N must be even");
+  const int64_t half = N / 2;
+  check_linear_inputs(out, mat1, packed, N, half);
+  const int64_t M = mat1.size(0);
+  const int64_t K = mat1.size(1);
+  if (M == 0) {
+    return;
+  }
+  const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
+  const int64_t n_chunk = std::min(max_n_chunk(K), half);
+  const SlicePlan p = plan_slices(M, K, n_chunk);
+  uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
+  uint8_t* b_base = w_base + stick_bytes(K, N);
+  const int64_t elem = mat1.element_size();
+  const int64_t o_bytes = p.slices_per_call * stick_bytes(p.rows, n_chunk);
+  const int64_t g_bytes = p.slices_per_call * p.rows * n_chunk * elem;
+  uint8_t* a_buf = aligned_workspace(p.a_bytes + o_bytes + 2 * g_bytes);
+  uint8_t* o_buf = a_buf + p.a_bytes;
+  uint8_t* g_buf = o_buf + o_bytes;
+  uint8_t* u_buf = g_buf + g_bytes;
+  const uint8_t* x_ptr = static_cast<const uint8_t*>(mat1.data_ptr());
+  const int64_t x_row_bytes = mat1.stride(0) * elem;
+  uint8_t* out_ptr = static_cast<uint8_t*>(out.data_ptr());
+  const int64_t out_row_bytes = out.stride(0) * elem;
+  const std::vector<float> inv = row_inv_rms(mat1, eps);
+
+  for (int64_t s0 = 0; s0 < p.num_slices; s0 += p.slices_per_call) {
+    const int64_t S = std::min(p.slices_per_call, p.num_slices - s0);
+    stickify_slices(s0, S, p, M, K, elem, x_row_bytes, x_ptr, a_buf, type);
+    ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
+
+    for (int64_t i0 = 0; i0 < half; i0 += n_chunk) {
+      const int64_t n = std::min(n_chunk, half - i0);
+      const int64_t gg = i0 / kStickCols;
+      const int64_t gu = (half + i0) / kStickCols;
+      ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
+      const int64_t o_slice_bytes = stick_bytes(p.rows, n);
+      const int64_t s_stride = p.rows * n * elem;
+
+      ZTensor zwg(ZDNN_2D, type, w_base + gg * stick_bytes(K, kStickCols), true,
+                  K, n);
+      ZTensor zbg(ZDNN_1D, type, b_base + gg * kPageBytes, true, n);
+      ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zwg.zt, &zbg.zt,
+                                      MATMUL_BCAST_OP_ADDITION, &zo.zt));
+      at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t s = begin; s < end; ++s) {
+          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
+          check_output_unstick(
+              zdnn_transform_origtensor(&zs.zt, g_buf + s * s_stride));
+        }
+      });
+
+      ZTensor zwu(ZDNN_2D, type, w_base + gu * stick_bytes(K, kStickCols), true,
+                  K, n);
+      ZTensor zbu(ZDNN_1D, type, b_base + gu * kPageBytes, true, n);
+      ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zwu.zt, &zbu.zt,
+                                      MATMUL_BCAST_OP_ADDITION, &zo.zt));
+      at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t s = begin; s < end; ++s) {
+          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
+          check_output_unstick(
+              zdnn_transform_origtensor(&zs.zt, u_buf + s * s_stride));
+        }
+      });
+      run_epilogue(g_buf, u_buf, out_ptr, s0, S, p.rows, M, n, i0, elem,
+                   out_row_bytes, inv.data(), mat1.scalar_type(), true);
+    }
+  }
+}
+
+}  // namespace
+
+at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
+                                      const std::optional<at::Tensor>& bias) {
+  return convert_weight_packed_impl(weight, bias, std::nullopt);
+}
+
+at::Tensor zdnn_convert_weight_packed_scaled(
+    const at::Tensor& weight, const std::optional<at::Tensor>& bias,
+    const at::Tensor& scale) {
+  return convert_weight_packed_impl(weight, bias, scale);
+}
+
+// out    : [M, N]
+// mat1   : [M, K]
+// packed : zdnn_convert_weight_packed(weight [N, K], bias)
+void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
+                               const at::Tensor& packed, int64_t N) {
+  check_linear_inputs(out, mat1, packed, N, N);
+  if (mat1.size(0) == 0) {
+    return;
+  }
+  linear_core(out, mat1, packed, N, nullptr);
+}
+
+// mat1 is the raw (un-normalized) input; ``packed`` was packed by
+// zdnn_convert_weight_packed_scaled with the RMSNorm's per-channel weight.
+void zdnn_weight_packed_linear_normed(at::Tensor& out, const at::Tensor& mat1,
+                                      const at::Tensor& packed, int64_t N,
+                                      double eps) {
+  check_linear_inputs(out, mat1, packed, N, N);
+  if (mat1.size(0) == 0) {
+    return;
+  }
+  const std::vector<float> inv = row_inv_rms(mat1, eps);
+  linear_core(out, mat1, packed, N, inv.data());
+}
+
+// out : [M, N/2]; mat1 and packed as for the normed variant.
+void zdnn_weight_packed_linear_gated(at::Tensor& out, const at::Tensor& mat1,
+                                     const at::Tensor& packed, int64_t N,
+                                     double eps) {
+  gated_impl(out, mat1, packed, N, eps);
 }

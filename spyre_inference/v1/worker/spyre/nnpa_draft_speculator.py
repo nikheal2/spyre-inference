@@ -158,7 +158,44 @@ def _hostify_attention(model: nn.Module, use_nnpa: bool) -> None:
         )
 
 
-def hostify_draft(model: nn.Module, nnpa_attention: bool = False) -> nn.Module:
+def _fold_granite_norms(model: nn.Module) -> None:
+    """Fold each Granite layer's pre-norm into the projection that reads it.
+
+    For a decoder layer with the plain Granite pattern -- separate
+    ``input_layernorm`` / ``post_attention_layernorm`` feeding a bias-free
+    ``qkv_proj`` / ``gate_up_proj`` -- the RMSNorm's per-channel weight is folded
+    into the linear weight at pack time and its per-row 1/rms into the linear's
+    output. The norm modules become identities, and the MLP's ``SiluAndMul``
+    folds into the gated projection.
+    """
+    for module in list(model.modules()):
+        inorm = getattr(module, "input_layernorm", None)
+        post = getattr(module, "post_attention_layernorm", None)
+        attn = getattr(module, "self_attn", None)
+        mlp = getattr(module, "mlp", None)
+        if inorm is None or post is None or attn is None or mlp is None:
+            continue
+        qkv = getattr(attn, "qkv_proj", None)
+        gu = getattr(mlp, "gate_up_proj", None)
+        if qkv is None or gu is None or not hasattr(mlp, "act_fn"):
+            continue
+        if getattr(qkv, "bias", None) is not None or getattr(gu, "bias", None) is not None:
+            continue
+        if not (hasattr(inorm, "weight") and hasattr(post, "weight")):
+            continue
+        qkv.nnpa_fold_scale = inorm.weight.detach().clone()
+        qkv.nnpa_fold_eps = float(inorm.variance_epsilon)
+        gu.nnpa_fold_scale = post.weight.detach().clone()
+        gu.nnpa_fold_eps = float(post.variance_epsilon)
+        gu.nnpa_gated = True
+        module.input_layernorm = nn.Identity()
+        module.post_attention_layernorm = nn.Identity()
+        mlp.act_fn = nn.Identity()
+
+
+def hostify_draft(
+    model: nn.Module, nnpa_attention: bool = False, fold_norms: bool = False
+) -> nn.Module:
     """Turn a vLLM draft built through Spyre's OOT hooks into a host model."""
     for module in list(model.modules()):
         cls = type(module)
@@ -174,14 +211,17 @@ def hostify_draft(model: nn.Module, nnpa_attention: bool = False) -> nn.Module:
                     compile_native=False
                 )
 
+    model.to(device="cpu")
+    model.eval()
+    if fold_norms:
+        _fold_granite_norms(model)
+
     for module in list(model.modules()):
         if isinstance(module, (LinearBase, ParallelLMHead)):
             module.quant_method = NnpaLinearMethod()
             module.quant_method.process_weights_after_loading(module)
 
     _hostify_attention(model, nnpa_attention)
-    model.to(device="cpu")
-    model.eval()
     return model
 
 
@@ -336,7 +376,9 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
 
         with set_model_tag("draft_model"), _single_tp():
             model = get_model(vllm_config=draft_vllm_config, prefix="draft_model")
-        return hostify_draft(model, draft_attention_on_nnpa(self.vllm_config))
+        archs = self.draft_model_config.architectures or []
+        fold_norms = any("GraniteForCausalLM" in a for a in archs)
+        return hostify_draft(model, draft_attention_on_nnpa(self.vllm_config), fold_norms)
 
     def _tp(self) -> tuple[Any, int, int, int]:
         if self._tp_group is None:

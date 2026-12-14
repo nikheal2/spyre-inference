@@ -24,8 +24,17 @@
 bool zdnn_is_available();
 at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
                                       const std::optional<at::Tensor>& bias);
+at::Tensor zdnn_convert_weight_packed_scaled(
+    const at::Tensor& weight, const std::optional<at::Tensor>& bias,
+    const at::Tensor& scale);
 void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
                                const at::Tensor& packed, int64_t N);
+void zdnn_weight_packed_linear_normed(at::Tensor& out, const at::Tensor& mat1,
+                                      const at::Tensor& packed, int64_t N,
+                                      double eps);
+void zdnn_weight_packed_linear_gated(at::Tensor& out, const at::Tensor& mat1,
+                                     const at::Tensor& packed, int64_t N,
+                                     double eps);
 at::Tensor zdnn_attention(const at::Tensor& q, const at::Tensor& kt,
                           const at::Tensor& v, const at::Tensor& mask);
 
@@ -38,10 +47,25 @@ TORCH_LIBRARY(_spyre_zdnn, ops) {
   ops.impl("zdnn_convert_weight_packed", torch::kCPU,
            &zdnn_convert_weight_packed);
   ops.def(
+      "zdnn_convert_weight_packed_scaled(Tensor weight, Tensor? bias, "
+      "Tensor scale) -> Tensor");
+  ops.impl("zdnn_convert_weight_packed_scaled", torch::kCPU,
+           &zdnn_convert_weight_packed_scaled);
+  ops.def(
       "zdnn_weight_packed_linear(Tensor(a0!) out, Tensor mat1, Tensor packed, "
       "int N) -> ()");
   ops.impl("zdnn_weight_packed_linear", torch::kCPU,
            &zdnn_weight_packed_linear);
+  ops.def(
+      "zdnn_weight_packed_linear_normed(Tensor(a0!) out, Tensor mat1, "
+      "Tensor packed, int N, float eps) -> ()");
+  ops.impl("zdnn_weight_packed_linear_normed", torch::kCPU,
+           &zdnn_weight_packed_linear_normed);
+  ops.def(
+      "zdnn_weight_packed_linear_gated(Tensor(a0!) out, Tensor mat1, "
+      "Tensor packed, int N, float eps) -> ()");
+  ops.impl("zdnn_weight_packed_linear_gated", torch::kCPU,
+           &zdnn_weight_packed_linear_gated);
   ops.def("zdnn_attention(Tensor q, Tensor kt, Tensor v, Tensor mask) -> Tensor");
   ops.impl("zdnn_attention", torch::kCPU, &zdnn_attention);
 }
