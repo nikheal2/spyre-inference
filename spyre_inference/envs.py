@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
     SPYRE_VISION_DYNAMIC_TILE: int = 0
-    SPYRE_VISION_DYNAMIC_SHARD: str = "body"
+    SPYRE_VISION_DYNAMIC_SHARD: str = "sharded"
 
 _cache: dict[str, Any] = {}
 
@@ -152,10 +152,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # patch count declared dynamic, in loops of this many rows, instead of once per token
     # budget. "0" (default) keeps the budgets.
     "SPYRE_VISION_DYNAMIC_TILE": lambda: int(os.getenv("SPYRE_VISION_DYNAMIC_TILE", "0")),
-    # How the dynamic tower runs at TP > 1: "body" (default) shards it as the budgets do and
-    # all-reduces inside each loop trip, "between" splits the loops and all-reduces whole
-    # outputs between them, "replicate" runs the whole tower unsharded on every rank.
-    "SPYRE_VISION_DYNAMIC_SHARD": lambda: os.getenv("SPYRE_VISION_DYNAMIC_SHARD") or "body",
+    # How the dynamic tower runs at TP > 1: "sharded" (default) shards it as the budgets do,
+    # "replicate" runs the whole tower unsharded on every rank.
+    "SPYRE_VISION_DYNAMIC_SHARD": lambda: os.getenv("SPYRE_VISION_DYNAMIC_SHARD") or "sharded",
 }
 # --8<-- [end:env-vars-definition]
 

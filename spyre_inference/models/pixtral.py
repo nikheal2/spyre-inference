@@ -31,7 +31,7 @@ the offset-major order changes how the merge lowers, not the result.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -143,17 +143,15 @@ class SpyrePixtralTransformerBlock(pixtral.TransformerBlock):
 class SpyrePixtralDynamicBlock(SpyrePixtralTransformerBlock):
     """The block over a patch count declared dynamic, as ``for_each_tile`` loops (#1787).
 
-    Sharded as the budget blocks are when ``shard`` is "body" or "between" (where the
-    all-reduces go, see ``pixtral_block_dynamic``); "replicate" runs it whole on every rank.
-    Called as ``(x, key_pad, cos, sin, max_rows)`` on ``[P, D]``.
+    Sharded over TP as the budget blocks are, unless ``replicate`` runs it whole on every
+    rank. Called as ``(x, key_pad, cos, sin, max_rows)`` on ``[P, D]``.
     """
 
-    def __init__(self, args, tile: int, shard: str, prefix: str = "") -> None:
+    def __init__(self, args, tile: int, replicate: bool, prefix: str = "") -> None:
         tp = get_tensor_model_parallel_world_size()
-        replicate = shard == "replicate" or tp == 1 or is_vit_use_data_parallel()
+        replicate = replicate or tp == 1 or is_vit_use_data_parallel()
         super().__init__(args, prefix=prefix, disable_tp=replicate)
         self.tile = tile
-        self.reduce: Literal["body", "between"] = "between" if shard == "between" else "body"
         # Resolved once: a ProcessGroup in Dynamo's path breaks the trace.
         self.group_name = None if replicate else _resolve_group_name(get_tp_group().device_group)
 
@@ -185,7 +183,6 @@ class SpyrePixtralDynamicBlock(SpyrePixtralTransformerBlock):
             tile=self.tile,
             max_rows=max_rows,
             group_name=self.group_name,
-            reduce=self.reduce,
         )
 
 
@@ -285,10 +282,8 @@ class SpyrePixtralForConditionalGeneration(
         if not isinstance(self.vision_encoder, pixtral.VisionTransformer):
             return
         shard = envs.SPYRE_VISION_DYNAMIC_SHARD
-        if shard not in ("body", "between", "replicate"):
-            raise ValueError(
-                f"SPYRE_VISION_DYNAMIC_SHARD={shard!r}: use body, between or replicate"
-            )
+        if shard not in ("sharded", "replicate"):
+            raise ValueError(f"SPYRE_VISION_DYNAMIC_SHARD={shard!r}: use sharded or replicate")
         layers = self.vision_encoder.transformer.layers
         for i in range(len(layers)):
             layer_prefix = maybe_prefix(prefix, f"vision_encoder.transformer.layers.{i}")
@@ -297,7 +292,7 @@ class SpyrePixtralForConditionalGeneration(
                     args, prefix=layer_prefix, disable_tp=is_vit_use_data_parallel()
                 )
                 if tile is None
-                else SpyrePixtralDynamicBlock(args, tile, shard, prefix=layer_prefix)
+                else SpyrePixtralDynamicBlock(args, tile, shard == "replicate", prefix=layer_prefix)
             )
         if tile is None:
             logger.info("Pixtral vision tower: per-budget graphs")
@@ -305,7 +300,7 @@ class SpyrePixtralForConditionalGeneration(
             tp = get_tensor_model_parallel_world_size()
             block = cast(SpyrePixtralDynamicBlock, layers[0])
             mode = (
-                f"sharded over TP={tp}, all-reduce {block.reduce}"
+                f"sharded over TP={tp}, all-reduce between loops"
                 if block.group_name
                 else f"unsharded, whole tower on each of {tp} rank(s)"
             )

@@ -174,12 +174,6 @@ def main() -> None:
         "--no-upcast", action="store_true", help="fp16 RMSNorm, to sidestep torch-spyre#6453"
     )
     parser.add_argument("--static-baseline", action="store_true")
-    parser.add_argument(
-        "--reduce",
-        choices=("body", "between"),
-        default="body",
-        help="under torchrun: all-reduce inside each loop trip, or between split loops",
-    )
     parser.add_argument("--iters", type=int, default=5)
     parser.add_argument("--json", help="write the rows here as well")
     args = parser.parse_args()
@@ -236,9 +230,8 @@ def main() -> None:
         max_rows=max_rows,
         upcast=not args.no_upcast,
         group_name=group_name,
-        reduce=args.reduce,
     )
-    report(f"tp={tp} reduce={args.reduce if tp > 1 else 'none'} tile={tile}")
+    report(f"tp={tp} tile={tile}")
     compiled = torch.compile(block, fullgraph=True)
     static = torch.compile(
         partial(reference_block, num_heads=args.heads), fullgraph=True, dynamic=False

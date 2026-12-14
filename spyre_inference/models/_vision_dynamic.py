@@ -31,7 +31,7 @@ within the tile, so the patch merge stays inside one trip.
 
 from __future__ import annotations
 
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -117,15 +117,12 @@ def pixtral_block_dynamic(
     eps: float = 1e-5,
     upcast: bool = True,
     group_name: str | None = None,
-    reduce: Literal["body", "between"] = "body",
 ) -> torch.Tensor:
     """``SpyrePixtralTransformerBlock`` on ``[P, D]`` patches, ``P`` declared dynamic.
 
     Tensor-parallel when ``group_name`` is set: ``w`` holds this rank's shards (its heads'
     q/k/v columns and o_proj rows, its share of the FFN) and ``num_heads`` its head count, as
-    vLLM's parallel linears shard them. ``reduce`` places the two all-reduces: inside the
-    loop body, per trip, or between loops on whole outputs. Which of the two torch-spyre
-    lowers correctly is untested (torch-spyre#6062 is the nearest known bug).
+    vLLM's parallel linears shard them.
 
     Args:
         x: ``[P, D]`` block input.
@@ -198,15 +195,12 @@ def pixtral_block_dynamic(
         gate, up = torch.matmul(n, w_gate_up).chunk(2, dim=-1)
         return torch.matmul(F.silu(gate) * up, w_down)
 
-    if group_name is None or reduce == "body":
-        # Sharded, each rank's o_proj and down projection are partial sums: reduced per trip.
-        def reduced(t):
-            return t if group_name is None else all_reduce(t, group_name)
+    if group_name is None:
 
         def ffn_body(_carry, tiles):
             x_t, a_t, wo, norm_w, w_gate_up, w_down = tiles
-            h = x_t + reduced(torch.matmul(a_t, wo))
-            return None, h + reduced(ffn(h, norm_w, w_gate_up, w_down))
+            h = x_t + torch.matmul(a_t, wo)
+            return None, h + ffn(h, norm_w, w_gate_up, w_down)
 
         _, out = for_each_tile(
             ffn_body,
@@ -217,8 +211,8 @@ def pixtral_block_dynamic(
         )
         return out
 
-    # reduce == "between": each partial sum leaves its loop whole and is reduced between
-    # loops, so no collective runs inside a loop body.
+    # Sharded, o_proj and the down projection give partial sums. A Spyre all-reduce runs once,
+    # outside every loop, so each sum leaves its loop whole and is reduced between loops.
     def o_body(_carry, tiles):
         a_t, wo = tiles
         return None, torch.matmul(a_t, wo)
