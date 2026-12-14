@@ -31,7 +31,7 @@ within the tile, so the patch merge stays inside one trip.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -116,8 +116,16 @@ def pixtral_block_dynamic(
     max_rows: int | None = None,
     eps: float = 1e-5,
     upcast: bool = True,
+    group_name: str | None = None,
+    reduce: Literal["body", "between"] = "body",
 ) -> torch.Tensor:
     """``SpyrePixtralTransformerBlock`` on ``[P, D]`` patches, ``P`` declared dynamic.
+
+    Tensor-parallel when ``group_name`` is set: ``w`` holds this rank's shards (its heads'
+    q/k/v columns and o_proj rows, its share of the FFN) and ``num_heads`` its head count, as
+    vLLM's parallel linears shard them. ``reduce`` places the two all-reduces: inside the
+    loop body, per trip, or between loops on whole outputs. Which of the two torch-spyre
+    lowers correctly is untested (torch-spyre#6062 is the nearest known bug).
 
     Args:
         x: ``[P, D]`` block input.
@@ -185,21 +193,65 @@ def pixtral_block_dynamic(
         attn_body, (q, k, v, key_pad), dims=(0, None, None, None), tile_size=tile, out_dim=0
     )
 
-    def ffn_body(_carry, tiles):
-        x_t, a_t, wo, norm_w, w_gate_up, w_down = tiles
-        h = x_t + torch.matmul(a_t, wo)
+    def ffn(h, norm_w, w_gate_up, w_down):
         n = rms_norm(h, norm_w, eps, upcast)
         gate, up = torch.matmul(n, w_gate_up).chunk(2, dim=-1)
-        return None, h + torch.matmul(F.silu(gate) * up, w_down)
+        return torch.matmul(F.silu(gate) * up, w_down)
 
-    _, out = for_each_tile(
-        ffn_body,
-        (x, attn, w.wo, w.ffn_norm, w.w_gate_up, w.w_down),
-        dims=(0, 0, None, None, None, None),
+    if group_name is None or reduce == "body":
+        # Sharded, each rank's o_proj and down projection are partial sums: reduced per trip.
+        def reduced(t):
+            return t if group_name is None else all_reduce(t, group_name)
+
+        def ffn_body(_carry, tiles):
+            x_t, a_t, wo, norm_w, w_gate_up, w_down = tiles
+            h = x_t + reduced(torch.matmul(a_t, wo))
+            return None, h + reduced(ffn(h, norm_w, w_gate_up, w_down))
+
+        _, out = for_each_tile(
+            ffn_body,
+            (x, attn, w.wo, w.ffn_norm, w.w_gate_up, w.w_down),
+            dims=(0, 0, None, None, None, None),
+            tile_size=tile,
+            out_dim=0,
+        )
+        return out
+
+    # reduce == "between": each partial sum leaves its loop whole and is reduced between
+    # loops, so no collective runs inside a loop body.
+    def o_body(_carry, tiles):
+        a_t, wo = tiles
+        return None, torch.matmul(a_t, wo)
+
+    _, o = for_each_tile(o_body, (attn, w.wo), dims=(0, None), tile_size=tile, out_dim=0)
+    o = all_reduce(o, group_name)
+
+    def ffn_partial_body(_carry, tiles):
+        x_t, o_t, norm_w, w_gate_up, w_down = tiles
+        h = x_t + o_t
+        return None, (h, ffn(h, norm_w, w_gate_up, w_down))
+
+    _, (h, f) = for_each_tile(
+        ffn_partial_body,
+        (x, o, w.ffn_norm, w.w_gate_up, w.w_down),
+        dims=(0, 0, None, None, None),
         tile_size=tile,
         out_dim=0,
     )
+    f = all_reduce(f, group_name)
+
+    def add_body(_carry, tiles):
+        h_t, f_t = tiles
+        return None, h_t + f_t
+
+    _, out = for_each_tile(add_body, (h, f), dims=(0, 0), tile_size=tile, out_dim=0)
     return out
+
+
+def all_reduce(t: torch.Tensor, group_name: str) -> torch.Tensor:
+    """A summing all-reduce over ``group_name``, as ``SpyreCommunicator.all_reduce`` lowers."""
+    out = torch.ops._c10d_functional.all_reduce(t, "sum", group_name)  # ty: ignore[invalid-argument-type]
+    return torch.ops._c10d_functional.wait_tensor(out)
 
 
 def pixtral_project_dynamic(

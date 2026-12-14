@@ -46,7 +46,8 @@ import torch.nn.functional as F  # noqa: E402
 MERGE_GROUPS = 4  # spatial_merge_size 2
 
 
-def _weights(hidden, heads, inter, head_dim, device, dtype, seed):
+def _weights(hidden, heads, inter, head_dim, seed):
+    """fp32 host weights, the same on every rank."""
     from spyre_inference.models._vision_dynamic import PixtralBlockWeights
     from spyre_inference.multimodal.utils import rope_perm_matrix
 
@@ -59,7 +60,7 @@ def _weights(hidden, heads, inter, head_dim, device, dtype, seed):
         return 1.0 + torch.randn(hidden, generator=gen) * 0.05
 
     width = heads * head_dim
-    host = PixtralBlockWeights(
+    return PixtralBlockWeights(
         attention_norm=norm(),
         wqkv=proj(hidden, 3 * width),
         wo=proj(width, hidden),
@@ -68,7 +69,26 @@ def _weights(hidden, heads, inter, head_dim, device, dtype, seed):
         w_down=proj(inter, hidden),
         rope_perm=rope_perm_matrix("pair", head_dim, torch.device("cpu"), torch.float32),
     )
-    return PixtralBlockWeights(*(t.to(device=device, dtype=dtype) for t in host))
+
+
+def _shard(w, rank, tp):
+    """This rank's shards, as vLLM's QKV, merged-column and row-parallel linears hold them."""
+    width, inter = w.wo.shape[0], w.w_down.shape[0]
+
+    def cols(t, parts, size):
+        step = size // tp
+        return torch.cat([p[:, rank * step : (rank + 1) * step] for p in t.chunk(parts, dim=1)], 1)
+
+    def rows(t, size):
+        step = size // tp
+        return t[rank * step : (rank + 1) * step]
+
+    return w._replace(
+        wqkv=cols(w.wqkv, 3, width),
+        wo=rows(w.wo, width),
+        w_gate_up=cols(w.w_gate_up, 2, inter),
+        w_down=rows(w.w_down, inter),
+    )
 
 
 def reference_block(x, key_pad, cos, sin, w, *, num_heads, eps=1e-5):
@@ -154,6 +174,12 @@ def main() -> None:
         "--no-upcast", action="store_true", help="fp16 RMSNorm, to sidestep torch-spyre#6453"
     )
     parser.add_argument("--static-baseline", action="store_true")
+    parser.add_argument(
+        "--reduce",
+        choices=("body", "between"),
+        default="body",
+        help="under torchrun: all-reduce inside each loop trip, or between split loops",
+    )
     parser.add_argument("--iters", type=int, default=5)
     parser.add_argument("--json", help="write the rows here as well")
     args = parser.parse_args()
@@ -166,7 +192,28 @@ def main() -> None:
     from spyre_inference.multimodal.utils import align_up
 
     warnings.simplefilter("error", FallbackWarning)
+    # Under `torchrun --nproc-per-node N`, the block is sharded over N cards, as
+    # torch-spyre's tests/distributed/test_all_reduce_compiled.py sets them up.
+    tp, rank, group_name = int(os.environ.get("WORLD_SIZE", "1")), 0, None
     device = torch.device("spyre")
+    if tp > 1:
+        import torch.distributed as dist
+        from torch.distributed._functional_collectives import _resolve_group_name
+
+        if args.static_baseline:
+            parser.error("--static-baseline is single-card only")
+        if args.heads % tp or args.intermediate % tp:
+            parser.error(f"--heads and --intermediate must divide by {tp} ranks")
+        rank = int(os.environ["RANK"])
+        device = torch.device(f"spyre:{os.environ.get('LOCAL_RANK', rank)}")
+        torch.spyre._impl._lazy_init()
+        dist.init_process_group("cpu:gloo,spyre:spyreccl")
+        group_name = _resolve_group_name(dist.group.WORLD)
+
+    def report(line):
+        if rank == 0:
+            print(line, flush=True)
+
     head_dim = args.hidden // args.heads
     tile = args.tile
     if tile % 64 or tile % MERGE_GROUPS:
@@ -178,16 +225,20 @@ def main() -> None:
 
     cos_table, sin_table = pixtral_rope_tables(head_dim, args.max_side, args.rope_theta)
     tables = (cos_table, sin_table, args.max_side)
-    w_cpu = _weights(args.hidden, args.heads, args.intermediate, head_dim, "cpu", torch.float32, 0)
-    w_dev = _weights(args.hidden, args.heads, args.intermediate, head_dim, device, torch.float16, 0)
+    w_cpu = _weights(args.hidden, args.heads, args.intermediate, head_dim, 0)
+    w_local = w_cpu if tp == 1 else _shard(w_cpu, rank, tp)
+    w_dev = w_local._make(t.contiguous().to(device=device, dtype=torch.float16) for t in w_local)
 
     block = partial(
         pixtral_block_dynamic,
-        num_heads=args.heads,
+        num_heads=args.heads // tp,
         tile=tile,
         max_rows=max_rows,
         upcast=not args.no_upcast,
+        group_name=group_name,
+        reduce=args.reduce,
     )
+    report(f"tp={tp} reduce={args.reduce if tp > 1 else 'none'} tile={tile}")
     compiled = torch.compile(block, fullgraph=True)
     static = torch.compile(
         partial(reference_block, num_heads=args.heads), fullgraph=True, dynamic=False
@@ -230,7 +281,13 @@ def main() -> None:
         want = _real_rows(want, rows, patches)
         row["cosine"] = round(F.cosine_similarity(got.flatten(), want.flatten(), dim=0).item(), 6)
         row["max_abs"] = round((got - want).abs().max().item(), 4)
-        print(json.dumps(row), flush=True)
+        if tp > 1:
+            # Every rank should hold the same reduced output; a stale or rank-local all-reduce
+            # (torch-spyre#6062) shows up as a low worst-rank cosine.
+            worst = torch.tensor([row["cosine"]])
+            dist.all_reduce(worst, op=dist.ReduceOp.MIN)
+            row["worst_rank_cosine"] = round(worst.item(), 6)
+        report(json.dumps(row))
 
         if args.static_baseline:
             static_in = [t.half().to(device) for t in (x, key_pad, cos, sin)]
@@ -244,10 +301,12 @@ def main() -> None:
         results.append(row)
 
     dynamic_graphs = sum(r["new_graphs"] for r in results)
-    print(f"dynamic block: {dynamic_graphs} graph(s) for {len(results)} sizes (want 1)")
-    if args.json:
+    report(f"dynamic block: {dynamic_graphs} graph(s) for {len(results)} sizes (want 1)")
+    if args.json and rank == 0:
         with open(args.json, "w") as f:
-            json.dump({"args": vars(args), "rows": results}, f, indent=2)
+            json.dump({"args": vars(args), "tp": tp, "rows": results}, f, indent=2)
+    if tp > 1:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

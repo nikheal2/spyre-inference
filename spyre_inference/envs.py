@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
     SPYRE_VISION_DYNAMIC_TILE: int = 0
+    SPYRE_VISION_DYNAMIC_SHARD: str = "body"
 
 _cache: dict[str, Any] = {}
 
@@ -149,8 +150,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
     # Pixtral (Ministral-3) only, experimental (#1787): compile the vision encoder once over a
     # patch count declared dynamic, in loops of this many rows, instead of once per token
-    # budget. "0" (default) keeps the budgets. The tower then runs unsharded on every rank.
+    # budget. "0" (default) keeps the budgets.
     "SPYRE_VISION_DYNAMIC_TILE": lambda: int(os.getenv("SPYRE_VISION_DYNAMIC_TILE", "0")),
+    # How the dynamic tower runs at TP > 1: "body" (default) shards it as the budgets do and
+    # all-reduces inside each loop trip, "between" splits the loops and all-reduces whole
+    # outputs between them, "replicate" runs the whole tower unsharded on every rank.
+    "SPYRE_VISION_DYNAMIC_SHARD": lambda: os.getenv("SPYRE_VISION_DYNAMIC_SHARD") or "body",
 }
 # --8<-- [end:env-vars-definition]
 

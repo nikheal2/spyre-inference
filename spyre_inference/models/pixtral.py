@@ -31,11 +31,14 @@ the offset-major order changes how the merge lowers, not the result.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed._functional_collectives import _resolve_group_name
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+from vllm.logger import init_logger
 from vllm.model_executor.models import pixtral
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
@@ -68,6 +71,8 @@ from spyre_inference.multimodal.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 
 class SpyrePixtralAttention(pixtral.Attention):
@@ -138,13 +143,19 @@ class SpyrePixtralTransformerBlock(pixtral.TransformerBlock):
 class SpyrePixtralDynamicBlock(SpyrePixtralTransformerBlock):
     """The block over a patch count declared dynamic, as ``for_each_tile`` loops (#1787).
 
-    Built unsharded: a loop body cannot all-reduce reliably yet (torch-spyre#6062), so every
-    rank runs the whole tower. Called as ``(x, key_pad, cos, sin, max_rows)`` on ``[P, D]``.
+    Sharded as the budget blocks are when ``shard`` is "body" or "between" (where the
+    all-reduces go, see ``pixtral_block_dynamic``); "replicate" runs it whole on every rank.
+    Called as ``(x, key_pad, cos, sin, max_rows)`` on ``[P, D]``.
     """
 
-    def __init__(self, args, tile: int, prefix: str = "") -> None:
-        super().__init__(args, prefix=prefix, disable_tp=True)
+    def __init__(self, args, tile: int, shard: str, prefix: str = "") -> None:
+        tp = get_tensor_model_parallel_world_size()
+        replicate = shard == "replicate" or tp == 1 or is_vit_use_data_parallel()
+        super().__init__(args, prefix=prefix, disable_tp=replicate)
         self.tile = tile
+        self.reduce: Literal["body", "between"] = "between" if shard == "between" else "body"
+        # Resolved once: a ProcessGroup in Dynamo's path breaks the trace.
+        self.group_name = None if replicate else _resolve_group_name(get_tp_group().device_group)
 
     def forward(  # ty: ignore[invalid-method-override]
         self,
@@ -173,6 +184,8 @@ class SpyrePixtralDynamicBlock(SpyrePixtralTransformerBlock):
             num_heads=attn.n_heads,
             tile=self.tile,
             max_rows=max_rows,
+            group_name=self.group_name,
+            reduce=self.reduce,
         )
 
 
@@ -271,6 +284,11 @@ class SpyrePixtralForConditionalGeneration(
         # With an image limit of 0, upstream leaves a placeholder instead of the tower.
         if not isinstance(self.vision_encoder, pixtral.VisionTransformer):
             return
+        shard = envs.SPYRE_VISION_DYNAMIC_SHARD
+        if shard not in ("body", "between", "replicate"):
+            raise ValueError(
+                f"SPYRE_VISION_DYNAMIC_SHARD={shard!r}: use body, between or replicate"
+            )
         layers = self.vision_encoder.transformer.layers
         for i in range(len(layers)):
             layer_prefix = maybe_prefix(prefix, f"vision_encoder.transformer.layers.{i}")
@@ -279,8 +297,19 @@ class SpyrePixtralForConditionalGeneration(
                     args, prefix=layer_prefix, disable_tp=is_vit_use_data_parallel()
                 )
                 if tile is None
-                else SpyrePixtralDynamicBlock(args, tile, prefix=layer_prefix)
+                else SpyrePixtralDynamicBlock(args, tile, shard, prefix=layer_prefix)
             )
+        if tile is None:
+            logger.info("Pixtral vision tower: per-budget graphs")
+        else:
+            tp = get_tensor_model_parallel_world_size()
+            block = cast(SpyrePixtralDynamicBlock, layers[0])
+            mode = (
+                f"sharded over TP={tp}, all-reduce {block.reduce}"
+                if block.group_name
+                else f"unsharded, whole tower on each of {tp} rank(s)"
+            )
+            logger.info("Pixtral vision tower: dynamic patch count, tile %d, %s", tile, mode)
 
     def process_weights_after_loading(self) -> None:
         """Reshape the patch-conv and merging weights for the vision graphs, in place, as the
@@ -299,6 +328,14 @@ class SpyrePixtralForConditionalGeneration(
             layer = self.patch_merger.merging_layer
             merge_weight = offset_major_merge_weight(linear_weight(layer), self._merge)
             layer.weight = nn.Parameter(merge_weight, requires_grad=False)
+        attention = cast(SpyrePixtralAttention, tower.transformer.layers[0].attention)
+        # Full is 3 * hidden wide; sharded, this rank holds 1/TP of it.
+        logger.info(
+            "Pixtral vision block 0 qkv_proj weight on this rank: %s (hidden %d, %d heads)",
+            list(cast(torch.Tensor, attention.qkv_proj.weight).shape),
+            self.vision_args.hidden_size,
+            attention.n_heads,
+        )
 
     # --- protocol methods upstream Pixtral does not provide ---
 
