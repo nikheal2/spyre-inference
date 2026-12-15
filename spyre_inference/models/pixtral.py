@@ -96,51 +96,50 @@ class SpyrePixtralAttention(pixtral.Attention):
         cos, sin = freqs_cis
         batch, patches, _ = x.shape
         qkv, _ = self.qkv_proj(x)
-        if pages is not None:
-            out = self._page_attention(qkv, cos, sin, pages)
-            out, _ = self.o_proj(out)
-            return out
         q, k, v = (
             t.reshape(batch, patches, self.n_heads, self.head_dim).transpose(1, 2)
             for t in qkv.chunk(3, dim=-1)
         )
         q = rope_rotate_matmul(q, cos, sin, self.rope_perm)
         k = rope_rotate_matmul(k, cos, sin, self.rope_perm)
-        out = padded_sdpa(q, k, v, mask)
-        out = out.transpose(1, 2).reshape(batch, patches, self.n_heads * self.head_dim)
+        if pages is not None:
+            out = self._page_attention(q, k, v, pages)
+        else:
+            out = padded_sdpa(q, k, v, mask)
+            out = out.transpose(1, 2).reshape(batch, patches, self.n_heads * self.head_dim)
         out, _ = self.o_proj(out)
         return out
 
     def _page_attention(
-        self, qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, pages: VisionPages
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pages: VisionPages
     ) -> torch.Tensor:
         """Attention over only ``pages``' keys, with the decoder's paged prefill kernel.
 
-        Every query row runs, padding included, as in the SDPA path; the key pages walked
-        are those holding real patches, their count declared dynamic, so one graph per
-        budget serves every image size.
+        Takes ``[1, H, P, d]`` q, k, v, RoPE applied, and returns ``[1, P, H * d]``. Every
+        query row runs, padding included, as in the SDPA path; the key pages walked are those
+        holding real patches, their count declared dynamic, so one graph per budget serves
+        every image size.
         """
         from spyre_inference.v1.attention.backends.spyre_attn import (
             _prefill_page_group_for_range,
             page_attn_prefill,
         )
 
-        heads, d = self.n_heads, self.head_dim
-        rows = qkv.shape[1]
-        # [P, H, d], the kernel's query layout: no transpose, RoPE broadcasts over heads.
-        q, k, v = (t.reshape(rows, heads, d) for t in qkv.chunk(3, dim=-1))
-        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-        q = rope_rotate_matmul(q, cos, sin, self.rope_perm)
-        k = rope_rotate_matmul(k, cos, sin, self.rope_perm)
+        _, heads, rows, d = q.shape
+
+        def flat(t: torch.Tensor) -> torch.Tensor:
+            # [1, H, P, d] -> [P, H * d], as the SDPA path lays out its output. RoPE stays
+            # in [1, H, P, d]: a [P, 1, d] table broadcast over [P, H, d] has no layout.
+            return t.transpose(1, 2).reshape(rows, heads * d)
 
         def to_pages(t: torch.Tensor) -> torch.Tensor:
-            # [P, H, d] -> head-major [P / PAGE, H, PAGE, d], the cache layout it gathers from.
-            t = t.reshape(rows // VISION_PAGE, VISION_PAGE, heads, d)
+            # [P, H * d] -> head-major [P / PAGE, H, PAGE, d], the cache layout it gathers from.
+            t = flat(t).reshape(rows // VISION_PAGE, VISION_PAGE, heads, d)
             return t.transpose(1, 2).contiguous()
 
         page_range = vision_page_range(rows, pages.granularity)
         out = page_attn_prefill(
-            query=q,
+            query=flat(q).reshape(rows, heads, d),
             query_row_index=pages.rows,
             k_pages=to_pages(k),
             v_pages=to_pages(v),
