@@ -127,19 +127,17 @@ class SpyrePixtralAttention(pixtral.Attention):
 
         _, heads, rows, d = q.shape
 
-        def flat(t: torch.Tensor) -> torch.Tensor:
-            # [1, H, P, d] -> [P, H * d], as the SDPA path lays out its output. RoPE stays
-            # in [1, H, P, d]: a [P, 1, d] table broadcast over [P, H, d] has no layout.
-            return t.transpose(1, 2).reshape(rows, heads * d)
-
+        # RoPE stays in [1, H, P, d] (a [P, 1, d] table broadcast over [P, H, d] has no
+        # layout), and each operand leaves it in one permute: going through [P, H * d] first
+        # fuses into one copy whose index Spyre cannot map.
         def to_pages(t: torch.Tensor) -> torch.Tensor:
-            # [P, H * d] -> head-major [P / PAGE, H, PAGE, d], the cache layout it gathers from.
-            t = flat(t).reshape(rows // VISION_PAGE, VISION_PAGE, heads, d)
-            return t.transpose(1, 2).contiguous()
+            # [1, H, P, d] -> head-major [P / PAGE, H, PAGE, d], the cache layout it gathers from.
+            t = t[0].reshape(heads, rows // VISION_PAGE, VISION_PAGE, d)
+            return t.permute(1, 0, 2, 3).contiguous()
 
         page_range = vision_page_range(rows, pages.granularity)
         out = page_attn_prefill(
-            query=flat(q).reshape(rows, heads, d),
+            query=q[0].transpose(0, 1).contiguous(),
             query_row_index=pages.rows,
             k_pages=to_pages(k),
             v_pages=to_pages(v),
