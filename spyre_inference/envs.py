@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
+    SPYRE_VISION_DYNAMIC_ATTN: int = 0
 
 _cache: dict[str, Any] = {}
 
@@ -149,6 +150,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # completes. "0" (default) encodes each image in one step. Compiled vision towers
     # (SpyreVisionEncoderMixin) only.
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
+    # Pixtral (Ministral-3) only, experimental (#1787): vision attention walks only the
+    # 64-key pages holding an image's patches, the page count declared dynamic in steps of
+    # this many pages, instead of attending over the whole padded budget. "0" (default) off.
+    "SPYRE_VISION_DYNAMIC_ATTN": lambda: int(os.getenv("SPYRE_VISION_DYNAMIC_ATTN", "0")),
 }
 # --8<-- [end:env-vars-definition]
 

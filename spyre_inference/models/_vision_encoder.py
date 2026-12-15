@@ -252,6 +252,15 @@ class SpyreVisionEncoderMixin:
         """
         return block(x, **block_kwargs)
 
+    def vision_upload(
+        self, values: dict[str, torch.Tensor], device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        """Copy the padded host buffers to ``device`` for ``encoder_cudagraph_forward``.
+
+        Default: each buffer as is. Override to add inputs derived from the padded buffers.
+        """
+        return {key: convert(value, device=device) for key, value in values.items()}
+
     def vision_merge(
         self, text: torch.Tensor, image: torch.Tensor, mask: torch.Tensor
     ) -> torch.Tensor:

@@ -30,25 +30,30 @@ the offset-major order changes how the merge lowers, not the result.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.fx.experimental import _config as fx_config
+from vllm.logger import init_logger
 from vllm.model_executor.models import pixtral
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._vision_encoder import (
     MASK_MIN,
     GatherTable,
     SpyreVisionEncoderMixin,
     VisionBuffer,
+    VisionEncodeState,
     offset_major,
     unbind_items,
 )
 from spyre_inference.multimodal.utils import (
+    STICK,
     align_up,
     linear_weight,
     padded_sdpa,
@@ -58,6 +63,10 @@ from spyre_inference.multimodal.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from spyre_inference.v1.attention.spyre_attn_bucketer import DynamicRange
+
+logger = init_logger(__name__)
 
 
 class SpyrePixtralAttention(pixtral.Attention):
@@ -82,10 +91,15 @@ class SpyrePixtralAttention(pixtral.Attention):
         x: torch.Tensor,
         mask: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        pages: VisionPages | None = None,
     ) -> torch.Tensor:
         cos, sin = freqs_cis
         batch, patches, _ = x.shape
         qkv, _ = self.qkv_proj(x)
+        if pages is not None:
+            out = self._page_attention(qkv, cos, sin, pages)
+            out, _ = self.o_proj(out)
+            return out
         q, k, v = (
             t.reshape(batch, patches, self.n_heads, self.head_dim).transpose(1, 2)
             for t in qkv.chunk(3, dim=-1)
@@ -96,6 +110,51 @@ class SpyrePixtralAttention(pixtral.Attention):
         out = out.transpose(1, 2).reshape(batch, patches, self.n_heads * self.head_dim)
         out, _ = self.o_proj(out)
         return out
+
+    def _page_attention(
+        self, qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, pages: VisionPages
+    ) -> torch.Tensor:
+        """Attention over only ``pages``' keys, with the decoder's paged prefill kernel.
+
+        Every query row runs, padding included, as in the SDPA path; the key pages walked
+        are those holding real patches, their count declared dynamic, so one graph per
+        budget serves every image size.
+        """
+        from spyre_inference.v1.attention.backends.spyre_attn import (
+            _prefill_page_group_for_range,
+            page_attn_prefill,
+        )
+
+        heads, d = self.n_heads, self.head_dim
+        rows = qkv.shape[1]
+        # [P, H, d], the kernel's query layout: no transpose, RoPE broadcasts over heads.
+        q, k, v = (t.reshape(rows, heads, d) for t in qkv.chunk(3, dim=-1))
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        q = rope_rotate_matmul(q, cos, sin, self.rope_perm)
+        k = rope_rotate_matmul(k, cos, sin, self.rope_perm)
+
+        def to_pages(t: torch.Tensor) -> torch.Tensor:
+            # [P, H, d] -> head-major [P / PAGE, H, PAGE, d], the cache layout it gathers from.
+            t = t.reshape(rows // VISION_PAGE, VISION_PAGE, heads, d)
+            return t.transpose(1, 2).contiguous()
+
+        page_range = vision_page_range(rows, pages.granularity)
+        out = page_attn_prefill(
+            query=q,
+            query_row_index=pages.rows,
+            k_pages=to_pages(k),
+            v_pages=to_pages(v),
+            page_index_table=pages.table,
+            mask_stack=pages.mask,
+            page_range=page_range,
+            scale=d**-0.5,
+            padded_query_len=rows,
+            num_heads=heads,
+            num_kv_heads=heads,
+            head_size=d,
+            page_group=_prefill_page_group_for_range(page_range, heads, d),
+        )
+        return out.reshape(1, rows, heads * d)
 
 
 class SpyrePixtralTransformerBlock(pixtral.TransformerBlock):
@@ -120,9 +179,68 @@ class SpyrePixtralTransformerBlock(pixtral.TransformerBlock):
         x: torch.Tensor,
         mask: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        pages: VisionPages | None = None,
     ) -> torch.Tensor:
-        h = x + self.attention(self.attention_norm(x), mask, freqs_cis)
+        h = x + self.attention(self.attention_norm(x), mask, freqs_cis, pages)
         return h + self.feed_forward(self.ffn_norm(h))
+
+
+# Keys per page of the paged vision attention: one fp16 stick.
+VISION_PAGE = STICK
+
+
+class VisionPages(NamedTuple):
+    """One encoder call's key pages for ``SpyrePixtralAttention``'s paged path.
+
+    ``table`` (``[n, INT32_ELEMS_PER_STICK]`` int32, page index at column 0) and ``mask``
+    (``[n, 1, VISION_PAGE]``, additive over keys) are declared dynamic over ``n`` pages in
+    steps of ``granularity``; ``rows`` is ``arange(P)``, the kernel's query rows.
+    """
+
+    table: torch.Tensor
+    mask: torch.Tensor
+    rows: torch.Tensor
+    granularity: int
+
+
+def vision_page_range(rows: int, granularity: int) -> DynamicRange:
+    """The page counts one budget of ``rows`` patch slots can walk."""
+    return {
+        "min": granularity,
+        "max": align_up(rows // VISION_PAGE, granularity),
+        "granularity": granularity,
+    }
+
+
+def vision_pages(key_pad: torch.Tensor, granularity: int, device: torch.device) -> VisionPages:
+    """The pages of a padded ``[P]`` key-pad row holding real patches (0, not ``MASK_MIN``).
+
+    Pixtral pads each merge-offset group at its own tail, so real pages are not a prefix.
+    The count rounds up to ``granularity`` by repeating the last page, fully masked, as the
+    decoder pads. Padding-only buffers (warmup's) walk every page.
+    """
+    from spyre_inference.v1.attention.backends.spyre_attn import _to_device_with_page_range
+    from spyre_inference.v1.attention.ops.layout import INT32_ELEMS_PER_STICK
+
+    rows = key_pad.shape[0]
+    real = (key_pad == 0).reshape(rows // VISION_PAGE, VISION_PAGE)
+    pages = real.any(dim=1).nonzero().flatten()
+    if pages.numel() == 0:
+        pages = torch.arange(real.shape[0])
+    n = align_up(pages.numel(), granularity)
+    index = torch.cat([pages, pages[-1:].expand(n - pages.numel())])
+    table = torch.zeros(n, INT32_ELEMS_PER_STICK, dtype=torch.int32)
+    table[:, 0] = index
+    keep = real[index]
+    keep[pages.numel() :] = False
+    mask = torch.where(keep, 0.0, MASK_MIN).to(torch.float16).unsqueeze(1)
+    page_range = vision_page_range(rows, granularity)
+    return VisionPages(
+        table=_to_device_with_page_range(table, page_range, device),
+        mask=_to_device_with_page_range(mask, page_range, device),
+        rows=convert(torch.arange(rows, dtype=torch.int32), device=device),
+        granularity=granularity,
+    )
 
 
 def pixtral_rope_tables(
@@ -186,6 +304,18 @@ class SpyrePixtralForConditionalGeneration(
         cos, sin = pixtral_rope_tables(head_dim, self._max_side, args.rope_theta)
         self.spyre_rope_table = GatherTable(torch.cat([cos, sin], dim=-1).half())
         self._head_dim = head_dim
+        self._page_granularity = envs.SPYRE_VISION_DYNAMIC_ATTN
+        if self._page_granularity < 0:
+            raise ValueError(f"SPYRE_VISION_DYNAMIC_ATTN={self._page_granularity} must be >= 0")
+        if self._page_granularity:
+            logger.info(
+                "Pixtral vision attention: walks only the key pages holding patches, "
+                "declared dynamic in steps of %d page(s) of %d keys",
+                self._page_granularity,
+                VISION_PAGE,
+            )
+        else:
+            logger.info("Pixtral vision attention: SDPA over the whole padded budget")
 
         # With an image limit of 0, upstream leaves a placeholder instead of the tower.
         if not isinstance(self.vision_encoder, pixtral.VisionTransformer):
@@ -288,6 +418,33 @@ class SpyrePixtralForConditionalGeneration(
 
     def vision_blocks(self) -> nn.ModuleList:
         return self.vision_encoder.transformer.layers
+
+    def vision_upload(
+        self, values: dict[str, torch.Tensor], device: torch.device
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = dict(super().vision_upload(values, device))
+        if self._page_granularity:
+            out["pages"] = vision_pages(values["key_pad"], self._page_granularity, device)
+        return out
+
+    def vision_start(self, inputs: dict[str, Any]) -> VisionEncodeState:
+        # The pages bypass vision_embed, whose graph would otherwise see them, to every block.
+        inputs = dict(inputs)
+        pages = inputs.pop("pages", None)
+        state = super().vision_start(inputs)
+        if pages is not None:
+            state.block_kwargs["pages"] = pages
+        return state
+
+    def vision_call_block(
+        self, block: nn.Module, x: torch.Tensor, block_kwargs: dict[str, Any]
+    ) -> torch.Tensor:
+        if "pages" not in block_kwargs:
+            return block(x, **block_kwargs)
+        # As the decoder's page walk: trace the page count size-obliviously, so a block traced
+        # at one count does not guard against a count of 1 and recompile for it.
+        with fx_config.patch(backed_size_oblivious=True):
+            return block(x, **block_kwargs)
 
     def vision_project(self, x: torch.Tensor, taps: list[torch.Tensor]) -> torch.Tensor:
         x = x.squeeze(0)

@@ -25,8 +25,6 @@ from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
-from spyre_inference.custom_ops.utils import convert
-
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
@@ -330,4 +328,4 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
 
     def _upload(self, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Copy host buffers to the encoder's device."""
-        return {key: convert(value, device=self.device) for key, value in values.items()}
+        return self._vision.vision_upload(values, self.device)

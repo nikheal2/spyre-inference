@@ -399,9 +399,7 @@ def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
         assert _cosine(got, want) > 0.995
 
 
-def _padded_device_inputs(model, images, token_budget):
-    from spyre_inference.custom_ops.utils import convert
-
+def _padded_host_inputs(model, images, token_budget):
     values = model.prepare_encoder_cudagraph_replay_buffers({"images": images}, 0, 0).values
     padding = model.get_encoder_cudagraph_config().padding_logics
     bufs = model.prepare_encoder_cudagraph_capture_inputs(
@@ -409,6 +407,13 @@ def _padded_device_inputs(model, images, token_budget):
     ).values
     for key, src in values.items():
         padding[key](bufs[key], src)
+    return bufs
+
+
+def _padded_device_inputs(model, images, token_budget):
+    from spyre_inference.custom_ops.utils import convert
+
+    bufs = _padded_host_inputs(model, images, token_budget)
     return {k: convert(v, device="spyre") for k, v in bufs.items()}
 
 
@@ -491,3 +496,76 @@ def test_block_compile_is_honoured(tp_group):
     mask = torch.ones(1, 1, 4, 4, dtype=torch.bool)
     block(x, mask, (torch.ones(4, head_dim), torch.zeros(4, head_dim)))
     assert graphs
+
+
+def test_vision_pages_take_each_merge_groups_real_pages():
+    """Each merge group pads at its own tail, so the real pages are not a prefix."""
+    from spyre_inference.models.pixtral import vision_pages
+
+    model = _spyre_model(_args(num_layers=1))
+    bufs = _padded_host_inputs(model, _images()[:1], token_budget=128)
+    pages = vision_pages(bufs["key_pad"], 3, torch.device("cpu"))
+
+    # 24 real rows at the head of each 128-row group: pages 0, 2, 4, 6, then the last
+    # repeated, fully masked, up to the granularity.
+    assert pages.table[:, 0].tolist() == [0, 2, 4, 6, 6, 6]
+    assert (pages.mask[:4, 0, :24] == 0).all()
+    assert (pages.mask[:4, 0, 24:] < 0).all()
+    assert (pages.mask[4:] < 0).all()
+
+
+@pytest.mark.parametrize("granularity", [1, 3])
+def test_page_attention_matches_sdpa(tp_group, monkeypatch, granularity):
+    """Walking only the real key pages gives the padded SDPA's result."""
+    from spyre_inference import envs
+
+    args = _args()
+    images = _images()[:1]
+    sdpa = _spyre_model(args)
+    monkeypatch.setenv("SPYRE_VISION_DYNAMIC_ATTN", str(granularity))
+    envs.clear_env_cache()
+    paged = _spyre_model(args)
+    bufs = _padded_host_inputs(sdpa, images, token_budget=128)
+    tokens = sum(sdpa.vision_item_tokens({"images": images}))
+    cpu = torch.device("cpu")
+
+    with torch.inference_mode():
+        want = sdpa.encoder_cudagraph_forward(sdpa.vision_upload(bufs, cpu))[:tokens]
+        got = paged.encoder_cudagraph_forward(paged.vision_upload(bufs, cpu))[:tokens]
+
+    torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_page_attention_serves_every_image_size_from_one_graph_on_spyre(tp_group, monkeypatch):
+    """Images walking 4 and 16 pages through the manager at one budget: no compile after
+    capture, and each output matches upstream."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    from dataclasses import replace
+
+    from torch._dynamo.utils import counters
+
+    from spyre_inference import envs
+
+    monkeypatch.setenv("SPYRE_VISION_DYNAMIC_ATTN", "1")
+    envs.clear_env_cache()
+    args = replace(_args(), image_size=32 * PATCH)
+    torch.manual_seed(1)
+    # 24 and 256 tokens: 1 and 4 pages per 256-row merge group.
+    images = [torch.randn(3, 8 * PATCH, 12 * PATCH), torch.randn(3, 32 * PATCH, 32 * PATCH)]
+    model = _spyre_model(args).to("spyre")
+    model.compile_vision_graphs()
+    model.max_tokens_per_item = 256
+    manager = _manager(model, budgets=(256,), device="spyre")
+
+    with torch.inference_mode():
+        expected = _reference(args, images)
+        manager.capture(graph_pool=None)
+        graphs = counters["stats"]["unique_graphs"]
+        actual = manager.execute({"images": images})
+
+    assert counters["stats"]["unique_graphs"] == graphs
+    assert manager.graph_hits == len(images) and manager.graph_misses == 0
+    for got, want in zip(actual, expected, strict=True):
+        assert _cosine(got, want) > 0.995
