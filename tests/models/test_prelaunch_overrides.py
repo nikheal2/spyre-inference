@@ -35,3 +35,31 @@ def test_the_processor_normalizes_images_for_every_spyre_tower(
     assert engine_args.mm_device_do_normalize
     apply_prelaunch_overrides(engine_args)
     assert engine_args.mm_device_do_normalize is False
+
+
+def test_mistral3_hf_config_uses_the_hf_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Mistral3's HF processor needs the HF tokenizer's [IMG] mapping; auto mode picks
+    mistral-common for a repo shipping tekken.json."""
+    monkeypatch.setattr(
+        _prelaunch, "load_hf_config", lambda args: SimpleNamespace(model_type="mistral3")
+    )
+    engine_args = EngineArgs(model=str(tmp_path))
+    assert engine_args.tokenizer_mode == "auto"
+    apply_prelaunch_overrides(engine_args)
+    assert engine_args.tokenizer_mode == "hf"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "tokenizer_mode"), [("llama", "auto"), ("mistral3", "mistral")]
+)
+def test_hf_tokenizer_override_leaves_other_modes_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, model_type: str, tokenizer_mode: str
+) -> None:
+    monkeypatch.setattr(
+        _prelaunch, "load_hf_config", lambda args: SimpleNamespace(model_type=model_type)
+    )
+    engine_args = EngineArgs(model=str(tmp_path), tokenizer_mode=tokenizer_mode)
+    apply_prelaunch_overrides(engine_args)
+    assert engine_args.tokenizer_mode == tokenizer_mode

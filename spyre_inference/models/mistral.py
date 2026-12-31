@@ -115,6 +115,19 @@ class SpyreMistralAttention(MistralAttention):
     """Llama-4 attention scaling computed on CPU and applied before rope."""
 
     def __init__(self, *args, **kwargs) -> None:
+        config = kwargs.get("config", args[0] if args else None)
+        # Transformers' ministral3 config keeps the scaling beta in rope_parameters,
+        # while vLLM's MistralAttention reads the Mistral-format llama_4_scaling block.
+        if config is not None and getattr(config, "llama_4_scaling", None) is None:
+            rope = getattr(config, "rope_parameters", None) or {}
+            if (beta := rope.get("llama_4_scaling_beta")) is not None:
+                config.llama_4_scaling = {
+                    "beta": beta,
+                    "original_max_position_embeddings": rope.get(
+                        "original_max_position_embeddings",
+                        config.max_position_embeddings,
+                    ),
+                }
         super().__init__(*args, **kwargs)
         if self.do_llama_4_scaling:
             _register_llama4_attn_scale_op()

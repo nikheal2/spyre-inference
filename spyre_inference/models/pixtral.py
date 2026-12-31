@@ -160,33 +160,52 @@ def unpermute_hf_vision_rope(weights, args: pixtral.VisionEncoderArgs):
         yield name, w
 
 
-def _images(mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+def _images(mm_kwargs: dict[str, Any], key: str) -> list[torch.Tensor]:
     """The ``[C, H, W]`` images in ``mm_kwargs``, whether batched in one tensor or a list."""
-    images = mm_kwargs.get("images")
+    images = mm_kwargs.get(key)
     return [] if images is None else unbind_items(images)
 
 
-class SpyrePixtralForConditionalGeneration(
-    SpyreVisionEncoderMixin, pixtral.PixtralForConditionalGeneration
-):
-    """Upstream Pixtral with its vision encoder compiled per token budget."""
+def fold_patch_conv(tower: Any, patch_width: int) -> None:
+    """Replace the patch conv with the linear weight ``vision_embed`` multiplies by."""
+    weight = tower.patch_conv.weight.detach().flatten(1)
+    weight_t = F.pad(weight, (0, patch_width - weight.shape[1])).t().contiguous()
+    # A plain holder, not the conv layer: nothing runs the conv, so the runner must not
+    # place a tiled conv copy of the weight on the card as well.
+    tower.patch_conv = nn.Module()
+    tower.patch_conv.weight = nn.Parameter(weight_t, requires_grad=False)
+
+
+def fold_merge_layer(layer: Any, merge: int) -> None:
+    """Replace the merging linear's weight with its per-offset-group layout."""
+    layer.weight = nn.Parameter(
+        offset_major_merge_weight(linear_weight(layer), merge), requires_grad=False
+    )
+
+
+class _SpyrePixtralVision(SpyreVisionEncoderMixin):
+    """Shared Spyre encoder hooks over a Pixtral-style vision tower."""
 
     # One image per call, so attention needs a [P] key-pad row, not a dense [P, P] image mask.
     vision_max_items_per_call = 1
-    vision_pixels_key = "images"
     vision_blocks_per_step = 8
 
-    # --- construction ---
+    vision_args: pixtral.VisionEncoderArgs
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self._init_spyre_vision(prefix)
+    def _vision_tower_module(self) -> Any:
+        raise NotImplementedError
+
+    def _has_vision_tower(self) -> bool:
+        raise NotImplementedError
+
+    def _vision_merge_size(self) -> int:
+        return self.vision_args.spatial_merge_size
 
     def _init_spyre_vision(self, prefix: str) -> None:
         """Set the mixin's attributes and swap in the Spyre blocks. Separate from ``__init__``
         so tests can run it on upstream modules without a full ``VllmConfig``."""
         args = self.vision_args
-        self._merge = args.spatial_merge_size if self.patch_merger is not None else 1
+        self._merge = self._vision_merge_size()
         self.patches_per_token = self._merge**2
         self.out_hidden_size = self.config.text_config.hidden_size
         self._max_side = args.image_size // args.patch_size
@@ -203,15 +222,118 @@ class SpyrePixtralForConditionalGeneration(
         self._head_dim = head_dim
 
         # With an image limit of 0, upstream leaves a placeholder instead of the tower.
-        if not isinstance(self.vision_encoder, pixtral.VisionTransformer):
+        if not self._has_vision_tower():
             return
-        layers = self.vision_encoder.transformer.layers
+        layers = self._vision_tower_module().transformer.layers
+        tower_path = getattr(self, "_vision_tower_name", "vision_encoder")
         for i in range(len(layers)):
             layers[i] = SpyrePixtralTransformerBlock(
                 args,
-                prefix=maybe_prefix(prefix, f"vision_encoder.transformer.layers.{i}"),
+                prefix=maybe_prefix(prefix, f"{tower_path}.transformer.layers.{i}"),
                 disable_tp=is_vit_use_data_parallel(),
             )
+
+    def _merge_patches(self, x: torch.Tensor, layer: Any) -> torch.Tensor:
+        """One ``[tokens, D]`` group per merge offset, each times its slice of the weight."""
+        x = x.reshape(self.patches_per_token, -1, x.shape[-1])
+        # [merge**2, D, D_out] since process_weights_after_loading.
+        merge_weight = cast(torch.Tensor, layer.weight)
+        return torch.matmul(x, merge_weight).sum(dim=0)
+
+    # --- protocol methods upstream models do not provide ---
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "image"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        images = _images(mm_kwargs, self.vision_pixels_key)
+        return {**mm_kwargs, self.vision_pixels_key: [images[i] for i in indices]}
+
+    # --- SpyreVisionEncoderMixin hooks ---
+
+    def vision_item_tokens(self, mm_kwargs: dict[str, Any]) -> list[int]:
+        p = self.vision_args.patch_size
+        return [
+            (img.shape[-2] // p) * (img.shape[-1] // p) // self.patches_per_token
+            for img in _images(mm_kwargs, self.vision_pixels_key)
+        ]
+
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        # Each budget is an encoder compile at warmup; smaller images pad up to 2048.
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(2048, largest), largest
+
+    def vision_inputs(self, mm_kwargs: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Offset-major patches of one image, each flattened as ``(c, py, px)`` like the conv
+        weight, with its RoPE position."""
+        images = _images(mm_kwargs, self.vision_pixels_key)
+        if len(images) != 1:
+            raise ValueError(f"one image per encoder call, got {len(images)}")
+        (img,) = images
+        p, m = self.vision_args.patch_size, self._merge
+        c, h, w = img.shape
+        assert h % (p * m) == 0 and w % (p * m) == 0, f"{h}x{w} is not a multiple of {p * m}"
+        hp, wp = h // p, w // p
+        patches = convert(img, device="cpu").reshape(c, hp, p, wp, p).permute(1, 3, 0, 2, 4)
+        flat = offset_major(patches.reshape(hp, wp, -1), m).flatten(0, 1).to(torch.float16)
+        grid = torch.arange(hp)[:, None] * self._max_side + torch.arange(wp)[None, :]
+        return {
+            "patches": F.pad(flat, (0, self._patch_width - flat.shape[1])),
+            "key_pad": torch.zeros(flat.shape[0], dtype=torch.float16),
+            "positions": offset_major(grid, m).flatten().to(torch.int64),
+        }
+
+    def vision_embed(self, values: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any]]:
+        tower = self._vision_tower_module()
+        # [patch width, D] since process_weights_after_loading.
+        patch_weight_t = cast(torch.Tensor, tower.patch_conv.weight)
+        # Batched, not unsqueezed after: the unsqueeze re-lays x off the blocks' layout.
+        x = torch.matmul(values["patches"].unsqueeze(0), patch_weight_t)
+        # ln_pre by hand, not tower.ln_pre: PixtralRMSNorm casts the whole tensor to fp32,
+        # which re-lays x off the blocks' layout and stops layer 0 sharing the block graph.
+        # Only the [rows, 1] statistics stay fp32; the elementwise math runs in x's dtype.
+        # The two scale roundings (rsqrt, then weight) are load-bearing: one rounding needs
+        # the fp32 full cast the layout forbids, or a folded [rows, D] fp32->fp16 operand --
+        # the mixed-EA case clip.py:_vision_layer_norm rules out. weight.to(x.dtype) keeps a
+        # fp32 weight (transformers' default) from promoting the activation.
+        norm = tower.ln_pre
+        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
+        x = x * torch.rsqrt(variance + norm.variance_epsilon).to(x.dtype)
+        x = x * norm.weight.to(x.dtype)
+        mask = values["key_pad"].to(x.dtype)[None, None, None, :]
+        rope = self.spyre_rope_table.gather(values["positions"])
+        freqs_cis = (rope[:, : self._head_dim], rope[:, self._head_dim :])
+        return x, {"mask": mask, "freqs_cis": freqs_cis}
+
+    def vision_blocks(self) -> nn.ModuleList:
+        return self._vision_tower_module().transformer.layers
+
+
+class SpyrePixtralForConditionalGeneration(
+    _SpyrePixtralVision, pixtral.PixtralForConditionalGeneration
+):
+    """Upstream Pixtral with its vision encoder compiled per token budget."""
+
+    vision_pixels_key = "images"
+    _vision_tower_name = "vision_encoder"
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._init_spyre_vision(prefix)
+
+    def _vision_tower_module(self) -> nn.Module:
+        return self.vision_encoder
+
+    def _has_vision_tower(self) -> bool:
+        return isinstance(self.vision_encoder, pixtral.VisionTransformer)
+
+    def _vision_merge_size(self) -> int:
+        return self.vision_args.spatial_merge_size if self.patch_merger is not None else 1
 
     # Upstream's mapper misses HF keys without a `model.` root, as Ministral-3 ships them, and
     # sends the projector's norm and patch merger to the adapter. Ours run first.
@@ -243,7 +365,7 @@ class SpyrePixtralForConditionalGeneration(
             p.data.fill_(float("nan"))
         vision_weights = []
         # A placeholder tower's keys are read onto the card, where the un-permute can't compile.
-        has_tower = isinstance(self.vision_encoder, pixtral.VisionTransformer)
+        has_tower = self._has_vision_tower()
         if has_tower:
             weights = unpermute_hf_vision_rope(weights, self.vision_args)
 
@@ -263,101 +385,16 @@ class SpyrePixtralForConditionalGeneration(
         """Reshape the patch-conv and merging weights for the vision graphs, in place, as the
         Spyre linears do, so one copy of each reaches the card. Runs on the host, before the
         runner moves the model to the card."""
-        if not isinstance(self.vision_encoder, pixtral.VisionTransformer):
+        if not self._has_vision_tower():
             return
-        tower = self.vision_encoder
-        weight = tower.patch_conv.weight.detach().flatten(1)
-        weight_t = F.pad(weight, (0, self._patch_width - weight.shape[1])).t().contiguous()
-        # A plain holder, not the conv layer: nothing runs the conv, so the runner must not
-        # place a tiled conv copy of the weight on the card as well.
-        tower.patch_conv = nn.Module()
-        tower.patch_conv.weight = nn.Parameter(weight_t, requires_grad=False)
+        fold_patch_conv(self.vision_encoder, self._patch_width)
         if self.patch_merger is not None:
-            layer = self.patch_merger.merging_layer
-            merge_weight = offset_major_merge_weight(linear_weight(layer), self._merge)
-            layer.weight = nn.Parameter(merge_weight, requires_grad=False)
-
-    # --- protocol methods upstream Pixtral does not provide ---
-
-    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
-        return "image"
-
-    def get_max_frames_per_video(self) -> int:
-        return 1
-
-    def select_encoder_cudagraph_items(
-        self, mm_kwargs: dict[str, Any], indices: list[int]
-    ) -> dict[str, Any]:
-        images = _images(mm_kwargs)
-        return {**mm_kwargs, "images": [images[i] for i in indices]}
-
-    # --- SpyreVisionEncoderMixin hooks ---
-
-    def vision_item_tokens(self, mm_kwargs: dict[str, Any]) -> list[int]:
-        p = self.vision_args.patch_size
-        return [
-            (img.shape[-2] // p) * (img.shape[-1] // p) // self.patches_per_token
-            for img in _images(mm_kwargs)
-        ]
-
-    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
-        # Each budget is an encoder compile at warmup; smaller images pad up to 2048.
-        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
-        return min(2048, largest), largest
-
-    def vision_inputs(self, mm_kwargs: dict[str, Any]) -> dict[str, torch.Tensor]:
-        """Offset-major patches of one image, each flattened as ``(c, py, px)`` like the conv
-        weight, with its RoPE position."""
-        images = _images(mm_kwargs)
-        if len(images) != 1:
-            raise ValueError(f"one image per encoder call, got {len(images)}")
-        (img,) = images
-        p, m = self.vision_args.patch_size, self._merge
-        c, h, w = img.shape
-        assert h % (p * m) == 0 and w % (p * m) == 0, f"{h}x{w} is not a multiple of {p * m}"
-        hp, wp = h // p, w // p
-        patches = convert(img, device="cpu").reshape(c, hp, p, wp, p).permute(1, 3, 0, 2, 4)
-        flat = offset_major(patches.reshape(hp, wp, -1), m).flatten(0, 1).to(torch.float16)
-        grid = torch.arange(hp)[:, None] * self._max_side + torch.arange(wp)[None, :]
-        return {
-            "patches": F.pad(flat, (0, self._patch_width - flat.shape[1])),
-            "key_pad": torch.zeros(flat.shape[0], dtype=torch.float16),
-            "positions": offset_major(grid, m).flatten().to(torch.int64),
-        }
-
-    def vision_embed(self, values: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any]]:
-        tower = self.vision_encoder
-        # [patch width, D] since process_weights_after_loading.
-        patch_weight_t = cast(torch.Tensor, tower.patch_conv.weight)
-        # Batched, not unsqueezed after: the unsqueeze re-lays x off the blocks' layout.
-        x = torch.matmul(values["patches"].unsqueeze(0), patch_weight_t)
-        # ln_pre by hand, not tower.ln_pre: PixtralRMSNorm casts the whole tensor to fp32,
-        # which re-lays x off the blocks' layout and stops layer 0 sharing the block graph.
-        # Only the [rows, 1] statistics stay fp32; the elementwise math runs in x's dtype.
-        # The two scale roundings (rsqrt, then weight) are load-bearing: one rounding needs
-        # the fp32 full cast the layout forbids, or a folded [rows, D] fp32->fp16 operand --
-        # the mixed-EA case clip.py:_vision_layer_norm rules out. weight.to(x.dtype) keeps a
-        # fp32 weight (transformers' default) from promoting the activation.
-        norm = tower.ln_pre
-        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        x = x * torch.rsqrt(variance + norm.variance_epsilon).to(x.dtype)
-        x = x * norm.weight.to(x.dtype)
-        mask = values["key_pad"].to(x.dtype)[None, None, None, :]
-        rope = self.spyre_rope_table.gather(values["positions"])
-        freqs_cis = (rope[:, : self._head_dim], rope[:, self._head_dim :])
-        return x, {"mask": mask, "freqs_cis": freqs_cis}
-
-    def vision_blocks(self) -> nn.ModuleList:
-        return self.vision_encoder.transformer.layers
+            fold_merge_layer(self.patch_merger.merging_layer, self._merge)
 
     def vision_project(self, x: torch.Tensor, taps: list[torch.Tensor]) -> torch.Tensor:
         x = x.squeeze(0)
         if self.pre_mm_projector_norm is not None:
             x = self.pre_mm_projector_norm(x)
         if self.patch_merger is not None:
-            # One [tokens, D] group per merge offset, each with its slice of the weight.
-            x = x.reshape(self.patches_per_token, -1, x.shape[-1])
-            # [merge**2, D, D_out] since process_weights_after_loading.
-            merge_weight = cast(torch.Tensor, self.patch_merger.merging_layer.weight)
-            x = torch.matmul(x, merge_weight).sum(dim=0)
+            x = self._merge_patches(x, self.patch_merger.merging_layer)
         return self.vision_language_adapter(x)

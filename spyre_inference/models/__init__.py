@@ -67,6 +67,9 @@ _ADAPTED_ARCHS: dict[str, str] = {
         "spyre_inference.models.granite_speech:SpyreGraniteSpeechForConditionalGeneration"
     ),
     "Ministral3ForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
+    "Mistral3ForConditionalGeneration": (
+        "spyre_inference.models.mistral3:SpyreMistral3ForConditionalGeneration"
+    ),
     "MuseGlimmerForCausalLM": "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM",
     "MuseGlimmerForConditionalGeneration": (
         "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM"
@@ -196,7 +199,7 @@ def apply_prelaunch_overrides(engine_args: EngineArgs) -> None:
     plugin leaves that to the worker, too late for an in-process engine, which by then
     has cached the upstream class of a multimodal architecture such as CLIP.
     """
-    from spyre_inference.models import clip, gemma4, muse_glimmer
+    from spyre_inference.models import clip, gemma4, mistral3, muse_glimmer
     from spyre_inference.models._prelaunch import load_hf_config
 
     register_models()
@@ -206,4 +209,5 @@ def apply_prelaunch_overrides(engine_args: EngineArgs) -> None:
         engine_args.mm_device_do_normalize = False
     gemma4.force_text_backbone(engine_args, hf_config)
     clip.force_disable_chunked_prefill(engine_args, hf_config)
+    mistral3.force_hf_tokenizer(engine_args, hf_config)
     muse_glimmer.disable_vision(engine_args, hf_config)

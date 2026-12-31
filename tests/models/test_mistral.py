@@ -269,6 +269,34 @@ def test_decoder_layer_bypass_is_still_necessary():
     )
 
 
+def test_attention_reads_scaling_from_hf_rope_parameters(monkeypatch):
+    """Transformers' ministral3 config keeps llama_4_scaling_beta in rope_parameters,
+    while upstream reads Mistral-format's llama_4_scaling dict."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.mistral import MistralAttention
+
+    from spyre_inference.models.mistral import SpyreMistralAttention
+
+    def _fake_init(self, config, *args, **kwargs):
+        nn.Module.__init__(self)
+        self.do_llama_4_scaling = False
+
+    monkeypatch.setattr(MistralAttention, "__init__", _fake_init)
+    config = SimpleNamespace(
+        rope_parameters={
+            "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 16384,
+        },
+        max_position_embeddings=262144,
+    )
+    SpyreMistralAttention(config)
+    assert config.llama_4_scaling == {
+        "beta": 0.1,
+        "original_max_position_embeddings": 16384,
+    }
+
+
 def test_non_scaling_attention_defers_to_upstream_forward(monkeypatch):
     """Every Mistral checkpoint gets this subclass, so a model without
     `llama_4_scaling` must run upstream's forward untouched."""
